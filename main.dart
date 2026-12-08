@@ -6391,6 +6391,161 @@ class BinFile {
 
 /// مسودة تعديل: بايتات الملف + سجل التغييرات.
 /// كل تعديل بيتحقق بإعادة فتح الملف كامل، ولو النتيجة مش مقروءة بيرجع نفسه.
+
+
+// ================= قاموس الأسماء (مرحلة 6) =================
+// قاموس بسيط: اسم إنجليزي ← اسم عربي. المطابقة بالاسم بالظبط أو ببادئة الاسم
+// (زي «BEIN SPORTS» مع «BEIN SPORTS 1»)، والقاموس قابل للتعديل والاستيراد من ملف.
+const Map<String, String> kDictStarter = {
+  'mbc 1': 'إم بي سي 1',
+  'mbc 2': 'إم بي سي 2',
+  'mbc 3': 'إم بي سي 3',
+  'mbc 4': 'إم بي سي 4',
+  'mbc 5': 'إم بي سي 5',
+  'mbc masr': 'إم بي سي مصر',
+  'mbc drama': 'إم بي سي دراما',
+  'mbc action': 'إم بي سي أكشن',
+  'mbc max': 'إم بي سي ماكس',
+  'mbc bollywood': 'إم بي سي بوليوود',
+  'on e': 'أون إي',
+  'on drama': 'أون دراما',
+  'on sport': 'أون سبورت',
+  'al nahar': 'النهار',
+  'al nahar drama': 'النهار دراما',
+  'al nahar sport': 'النهار سبورت',
+  'cnn': 'سي إن إن',
+  'bbc': 'بي بي سي',
+  'sky news': 'سكاي نيوز',
+  'bein sports': 'بي إن سبورت',
+  'rotana cinema': 'روتانا سينما',
+  'rotana classic': 'روتانا كلاسيك',
+  'rotana khalejia': 'روتانا خليجية',
+  'spacetoon': 'سبيستون',
+  'majid': 'ماجد',
+  'discovery': 'ديسكفري',
+  'nat geo': 'ناشيونال جيوغرافيك',
+  'al jazeera': 'الجزيرة',
+  'al arabiya': 'العربية',
+  'extra news': 'إكسترا نيوز',
+  'dmc': 'دي إم سي',
+  'nile drama': 'نايل دراما',
+  'nile cinema': 'نايل سينما',
+  'nile comedy': 'نايل كوميدي',
+  'nile life': 'نايل لايف',
+  'nile news': 'نايل نيوز',
+  'dubai tv': 'دبي',
+  'abu dhabi': 'أبو ظبي',
+  'samar': 'سمر',
+  'cbc': 'سي بي سي',
+  'dream': 'دريم',
+  'al kahera': 'القاهرة',
+  'al oula': 'الأولى',
+  'al masriya': 'المصرية',
+};
+
+Map<String, String> dictLoad() {
+  try {
+    final raw = Store.p.getString('name_dict');
+    if (raw == null || raw.isEmpty) return Map.of(kDictStarter);
+    final m = jsonDecode(raw);
+    if (m is! Map) return Map.of(kDictStarter);
+    final out = <String, String>{};
+    m.forEach((k, v) {
+      if ('$k'.trim().isNotEmpty && '$v'.trim().isNotEmpty) out['$k'.trim().toLowerCase()] = '$v'.trim();
+    });
+    return out.isEmpty ? Map.of(kDictStarter) : out;
+  } catch (_) {
+    return Map.of(kDictStarter);
+  }
+}
+
+Future<void> dictSave(Map<String, String> d) =>
+    Store.p.setString('name_dict', jsonEncode(d));
+
+/// استيراد قاموس من نص: كل سطر «الإنجليزي <فاصل> العربي» (تاب، فاصلة، أو =).
+Map<String, String> dictParse(String text) {
+  final out = <String, String>{};
+  for (final line in text.split(RegExp(r'[\r\n]'))) {
+    final t = line.trim();
+    if (t.isEmpty || t.startsWith('#')) continue;
+    final m = RegExp(r'^(.+?)\s*(?:\t|=|,|;)\s*(.+)$').firstMatch(t);
+    if (m == null) continue;
+    final k = m.group(1)!.trim().toLowerCase();
+    final v = m.group(2)!.trim();
+    if (k.isNotEmpty && v.isNotEmpty) out[k] = v;
+  }
+  return out;
+}
+
+String dictNorm(String s) => s
+    .toLowerCase()
+    .replaceAll(RegExp(r'[\-_.,:;\u00a0]'), ' ')
+    .replaceAll(RegExp(r'\s+'), ' ')
+    .trim();
+
+/// الاسم العربي لو في مطابقة، أو null. بالظبط الأول، وبعدين أطول بادئة.
+String? dictArabic(String name, Map<String, String> dict) {
+  final n = dictNorm(name);
+  if (n.isEmpty) return null;
+  final exact = dict[n];
+  if (exact != null) return exact;
+  final keys = dict.keys.toList()..sort((a, b) => b.length.compareTo(a.length));
+  for (final k in keys) {
+    if (n == k) return dict[k];
+    if (n.startsWith('$k ') || n.startsWith('$k-')) {
+      final rest = n.substring(k.length).trim();
+      return rest.isEmpty ? dict[k] : '${dict[k]} $rest';
+    }
+  }
+  return null;
+}
+
+// ================= دمج ملفات القنوات (مرحلة 5) =================
+/// خطة الدمج: بنضيف قنوات الملف التاني اللي ترددها موجود في الأول بنفس (تردد/معدل/استقطاب).
+/// القناة اللي ترددها مش موجود بتتساب وبتتعدّ، ومفيش تردد أو قمر بيتضاف — لأن ربط التردد
+/// بقمره في الملف مش متأكدين منه، ومش هنكتب حاجة بالتخمين.
+class BinMergePlan {
+  final List<Uint8List> recs;
+  final int skipped;
+  final int otherTv;
+  const BinMergePlan(this.recs, this.skipped, this.otherTv);
+  int get added => recs.length;
+  bool get ok => recs.isNotEmpty;
+}
+
+BinMergePlan? planMerge(BinFile a, BinFile b) {
+  if (a.lay.key != b.lay.key) return null;
+  final bTps = b.transponders();
+  // ممكن يكون في أكتر من تردد بنفس (تردد/معدل/استقطاب) — بنحتفظ بكلهم
+  // وبنفضّل نفس رقم التردد لو موجود، عشان الملف مع نفسه يطلع زي ما هو بالظبط.
+  final keyToA = <String, List<int>>{};
+  for (final t in a.transponders()) {
+    keyToA.putIfAbsent('${t.freq}|${t.sym}|${t.polH ? 1 : 0}', () => <int>[]).add(t.index);
+  }
+  final rec = a.lay.rec;
+  final out = <Uint8List>[];
+  var skipped = 0;
+  for (var i = 0; i < b.tvN; i++) {
+    final tp = b.chTp(i);
+    if (tp < 0 || tp >= bTps.length) {
+      skipped++;
+      continue;
+    }
+    final t = bTps[tp];
+    final cand = keyToA['${t.freq}|${t.sym}|${t.polH ? 1 : 0}'];
+    if (cand == null || cand.isEmpty) {
+      skipped++;
+      continue;
+    }
+    final ai = cand.contains(tp) ? tp : cand.first;
+    final r = Uint8List.fromList(b.raw.sublist(b.chRec(i), b.chRec(i) + rec));
+    r[44] = ai & 0xFF;
+    r[45] = (ai >> 8) & 0xFF;
+    out.add(r);
+  }
+  return BinMergePlan(out, skipped, b.tvN);
+}
+
 class BinDraft {
   Uint8List buf;
   final String fileName;
@@ -6485,6 +6640,7 @@ class BinDraft {
     final old = view.chName(i, radio: radio);
     final clean = name.trim();
     if (clean.isEmpty || clean == old) return false;
+    if (!binNameLossless(clean)) return false;
     return _apply(
       'اسم قناة: «$old» ← «$clean»',
       (next, v) {
@@ -6501,6 +6657,10 @@ class BinDraft {
     if (idxs.isEmpty) return 0;
     final olds = [for (final i in idxs) view.chName(i, radio: radio)];
     final news = [for (var k = 0; k < idxs.length; k++) nameFor(idxs[k], olds[k]).trim()];
+    // أي اسم فيه حرف مش بيتكتب في الملف بيتساب زي ما هو بدل ما يتحوّل لـ'?'
+    for (var k = 0; k < news.length; k++) {
+      if (news[k].isNotEmpty && !binNameLossless(news[k])) news[k] = '';
+    }
     var changed = 0;
     for (var k = 0; k < idxs.length; k++) {
       if (news[k].isNotEmpty && news[k] != olds[k]) changed++;
@@ -6744,6 +6904,64 @@ class BinDraft {
     );
   }
 
+  /// ترتيب حسب التصنيفات: بيغيّر ترتيب سجلات القنوات بس، ومش بيلمس أي بايت جوه أي سجل.
+  /// غير المطابق بييجي في الآخر بترتيبه الحالي (نفس اللي المحرر المرجعي بيقوله).
+  int sortByCategory(List<(String, List<String>)> cats, {bool radio = false}) {
+    final v = BinFile.open(buf).file;
+    if (v == null) return 0;
+    final n = v.chCount(radio: radio);
+    if (n < 2) return 0;
+    final catOf = <int>[];
+    for (var i = 0; i < n; i++) {
+      catOf.add(catIndexOf(v.chName(i, radio: radio), cats));
+    }
+    final order = <int>[for (var i = 0; i < n; i++) i]
+      ..sort((a, b) => catOf[a] != catOf[b] ? catOf[a].compareTo(catOf[b]) : a.compareTo(b));
+    var moved = 0;
+    for (var i = 0; i < n; i++) {
+      if (order[i] != i) moved++;
+    }
+    if (moved == 0) return 0;
+    final ok = _apply(
+      'ترتيب حسب التصنيفات: $moved قناة اتحركت',
+      (next, v2) {
+        final rec = radio ? v2.lay.radRec : v2.lay.rec;
+        final base = radio ? v2.radOff : v2.tvOff;
+        final block = Uint8List.fromList(next.sublist(base, base + n * rec));
+        for (var i = 0; i < n; i++) {
+          final src = order[i] * rec;
+          next.setRange(base + i * rec, base + i * rec + rec, block.sublist(src, src + rec));
+        }
+      },
+    );
+    return ok ? moved : 0;
+  }
+
+
+  /// مرحلة 5: تنفيذ خطة الدمج — قنوات بتتضاف في آخر قايمة التلفزيون، والعدّاد بيزيد،
+  /// والباقي (راديو + ذيل الملف) بيتزحزح زي ما هو.
+  bool applyMerge(BinMergePlan p, String otherName) {
+    final a = BinFile.open(buf).file;
+    if (a == null || !p.ok) return false;
+    final rec = a.lay.rec;
+    final tvEnd = a.tvOff + a.tvN * rec;
+    final out = Uint8List(a.raw.length + p.added * rec);
+    out.setRange(0, tvEnd, a.raw);
+    for (var i = 0; i < p.added; i++) {
+      out.setRange(tvEnd + i * rec, tvEnd + (i + 1) * rec, p.recs[i]);
+    }
+    out.setRange(tvEnd + p.added * rec, out.length, a.raw.sublist(tvEnd));
+    final cnt = a.tvN + p.added;
+    out[12] = cnt & 0xFF;
+    out[13] = (cnt >> 8) & 0xFF;
+    out[14] = (cnt >> 16) & 0xFF;
+    out[15] = (cnt >> 24) & 0xFF;
+    final chk = BinFile.open(out).file;
+    if (chk == null || chk.tvN != cnt) return false;
+    _commit(out, 'دمج ${p.added} قناة من «$otherName»${p.skipped > 0 ? ' · اتساب ${p.skipped}' : ''}');
+    return true;
+  }
+
   Uint8List save() => Uint8List.fromList(buf);
 }
 
@@ -6804,6 +7022,19 @@ String _decodeBinNameRaw(List<int> field) {
 }
 
 /// ترميز اسم لحقل ثابت العرض. العربي بياخد 0x02 قبله، زي ما المحرر بيعمل.
+
+/// هل الاسم ده ممكن يتكتب في الملف من غير ما يخسر حرف؟
+/// المسار العربي (بايت 2 + ISO-8859-6) بيرمي '?' لأي حرف مش في الجدول (زي ü)،
+/// فبنرفض الاسم بدل ما نكتب حرف غلط من غير ما حد ياخد باله.
+bool binNameLossless(String name) {
+  if (name.codeUnits.every((c) => c <= 0xFF)) return true;
+  for (final c in name.codeUnits) {
+    if (c < 0x80) continue;
+    if (!_iso6Rev.containsKey(c)) return false;
+  }
+  return true;
+}
+
 Uint8List encodeBinName(String name, int width) {
   final out = <int>[];
   final latin = name.codeUnits.every((c) => c <= 0xFF);
@@ -6830,6 +7061,56 @@ Uint8List encodeBinName(String name, int width) {
 
 
 /// تسليم ملف للمحرر قبل ما الشاشة تتبني (زر «افتح في المحرر» أو اختبار).
+
+// ================= التصنيفات (مرحلة 4) =================
+// الترتيب هنا هو أولوية المطابقة: أول تصنيف فيه كلمة من اسم القناة هو اللي بيتحسب.
+// الكلمات دي افتراضية وقابلة للتعديل من جوه التطبيق — مش جدول المحرر المرجعي نفسه.
+const List<(String, List<String>)> kCatDefaults = [
+  ('أخبار', ['news', 'أخبار', 'اخبار', 'إخبارية', 'cnn', 'bbc', 'sky news', 'الجزيرة', 'العربية', 'extra news', 'dmc news']),
+  ('رياضة', ['sport', 'sports', 'رياضة', 'bein', 'ssc', 'ad sport', 'dubai sport', 'on sport']),
+  ('أفلام', ['movie', 'movies', 'cinema', 'film', 'أفلام', 'افلام', 'سينما', 'mbc 2', 'mbc max', 'mbc action', 'rotana cinema']),
+  ('مسلسلات', ['series', 'drama', 'دراما', 'مسلسل', 'مسلسلات', 'mbc drama', 'osn']),
+  ('أطفال', ['kids', 'kid', 'baby', 'cartoon', 'أطفال', 'اطفال', 'tom', 'spacetoon', 'majid', 'mbc 3', ' toy']),
+  ('موسيقى', ['music', 'موسيقى', 'مزيكا', 'mtv', 'nogoum', 'غنا']),
+  ('علوم', ['science', 'documentary', 'doc ', 'discovery', 'nat geo', 'ناشيونال', 'وثائقي']),
+  ('ديني', ['quran', 'قرآن', 'قران', 'إسلامي', 'islamic', 'sunnah', 'رسالة', 'دين']),
+];
+
+List<(String, List<String>)> catsLoad() {
+  try {
+    final raw = Store.p.getString('cat_table');
+    if (raw == null || raw.isEmpty) return List.of(kCatDefaults);
+    final l = jsonDecode(raw);
+    if (l is! List) return List.of(kCatDefaults);
+    final out = <(String, List<String>)>[];
+    for (final e in l) {
+      if (e is Map && e['n'] != null) {
+        out.add(('${e['n']}', [for (final k in (e['k'] as List? ?? const [])) '$k']));
+      }
+    }
+    return out.isEmpty ? List.of(kCatDefaults) : out;
+  } catch (_) {
+    return List.of(kCatDefaults);
+  }
+}
+
+Future<void> catsSave(List<(String, List<String>)> cats) => Store.p.setString(
+      'cat_table',
+      jsonEncode([for (final c in cats) {'n': c.$1, 'k': c.$2}]),
+    );
+
+/// رقم أول تصنيف بيطابق اسم القناة، أو عدد التصنيفات لو مفيش مطابقة.
+int catIndexOf(String name, List<(String, List<String>)> cats) {
+  final n = name.toLowerCase();
+  for (var i = 0; i < cats.length; i++) {
+    for (final w in cats[i].$2) {
+      final t = w.trim().toLowerCase();
+      if (t.isNotEmpty && n.contains(t)) return i;
+    }
+  }
+  return cats.length;
+}
+
 class EditorHandoff {
   static Uint8List? bytes;
   static String name = '';
@@ -7451,6 +7732,42 @@ class _EditorPageState extends State<EditorPage> {
                 ),
               ),
               const SizedBox(height: 8),
+              if ((_tab == 0 || _tab == 1) && !_selMode)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton.icon(
+                      onPressed: () => _catSheet(),
+                      icon: const Icon(Icons.category_rounded, size: 16),
+                      label: const Text('رتّب حسب التصنيفات', style: TextStyle(fontSize: 11.5)),
+                    ),
+                  ),
+                ),
+              if ((_tab == 0) && !_selMode)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton.icon(
+                      onPressed: () => _mergeSheet(),
+                      icon: const Icon(Icons.call_merge_rounded, size: 16),
+                      label: const Text('دمج مع ملف تاني', style: TextStyle(fontSize: 11.5)),
+                    ),
+                  ),
+                ),
+              if ((_tab == 0 || _tab == 1) && !_selMode)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton.icon(
+                      onPressed: () => _dictSheet(),
+                      icon: const Icon(Icons.translate_rounded, size: 16),
+                      label: const Text('عرّب الأسماء من القاموس', style: TextStyle(fontSize: 11.5)),
+                    ),
+                  ),
+                ),
               if (_selMode && (_tab == 0 || _tab == 1)) _selBar(),
               if (_tab == 0 || _tab == 1) ...[
                 if (chans.isEmpty)
@@ -7468,6 +7785,295 @@ class _EditorPageState extends State<EditorPage> {
         _saveBar(d),
       ],
     );
+  }
+
+
+
+
+  /// مرحلة 6: تعريب الأسماء من القاموس — معاينة قبل أي كتابة، وخطوة واحدة في التراجع.
+  Future<void> _dictSheet() async {
+    final d = _d;
+    if (d == null) return;
+    final radio = _tab == 1;
+    var dict = dictLoad();
+    final res = await showModalBottomSheet<bool>(
+      context: context,
+      backgroundColor: kSurface,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
+      builder: (c) => StatefulBuilder(
+        builder: (c, ss) {
+          final v = d.view;
+          final n = v.chCount(radio: radio);
+          final hits = <(int, String, String)>[];
+          for (var i = 0; i < n; i++) {
+            final old = v.chName(i, radio: radio);
+            final ar = dictArabic(old, dict);
+            if (ar != null && ar != old) hits.add((i, old, ar));
+          }
+          return SafeArea(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(16, 12, 16, 12 + MediaQuery.of(c).viewInsets.bottom),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('عرّب الأسماء من القاموس', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: Colors.white)),
+                  const SizedBox(height: 3),
+                  Text('${hits.length} قناة من $n ليها اسم في القاموس. الباقي ما بيتغيّرش.',
+                      style: const TextStyle(fontSize: 11, color: kMuted, height: 1.45)),
+                  const SizedBox(height: 6),
+                  Flexible(
+                    child: ListView(
+                      shrinkWrap: true,
+                      children: [
+                        for (final h in hits.take(60))
+                          ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            title: Text(h.$2, style: const TextStyle(fontSize: 11.5, color: kMuted)),
+                            subtitle: Text(h.$3, style: const TextStyle(fontSize: 12.5, color: Colors.white, fontWeight: FontWeight.w700)),
+                          ),
+                        if (hits.length > 60)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 6),
+                            child: Text('و${hits.length - 60} كمان…', style: const TextStyle(fontSize: 10.5, color: kMuted)),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      TextButton(
+                        onPressed: () async {
+                          final picked = await FilePicker.pickFile(dialogTitle: 'قاموس (إنجليزي، عربي)', type: FileType.any);
+                          if (picked == null) return;
+                          final txt = utf8.decode(await picked.readAsBytes(), allowMalformed: true);
+                          final add = dictParse(txt);
+                          if (add.isEmpty) return;
+                          dict = {...dict, ...add};
+                          await dictSave(dict);
+                          ss(() {});
+                        },
+                        child: const Text('استورد قاموس', style: TextStyle(fontSize: 11)),
+                      ),
+                      const Spacer(),
+                      FilledButton.icon(
+                        onPressed: hits.isEmpty ? null : () => Navigator.pop(c, true),
+                        icon: const Icon(Icons.translate_rounded, size: 18),
+                        label: Text('عرّب ${hits.length} اسم', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    if (res != true) return;
+    final v = d.view;
+    final n = v.chCount(radio: radio);
+    final idxs = <int>[];
+    for (var i = 0; i < n; i++) {
+      final old = v.chName(i, radio: radio);
+      final ar = dictArabic(old, dict);
+      if (ar != null && ar != old) idxs.add(i);
+    }
+    if (idxs.isEmpty) return;
+    final done = d.renameMany(idxs, (i, old) => dictArabic(old, dict) ?? old, radio: radio);
+    if (!mounted) return;
+    setState(() {});
+    snack(context, done == 0 ? 'مفيش اسم اتغيّر' : 'اتعرّب $done اسم — الأصل ما اتغيرش، احفظ نسخة جديدة');
+  }
+
+  /// مرحلة 5: دمج قنوات ملف تاني. الأعداد بتتعرض قبل أي كتابة، والترددات والأقمار مش بتتغيّر.
+  Future<void> _mergeSheet() async {
+    final d = _d;
+    if (d == null) return;
+    final picked = await FilePicker.pickFile(dialogTitle: 'اختار الملف التاني', type: FileType.any);
+    if (picked == null) return;
+    final bytes = await picked.readAsBytes();
+    final other = BinFile.open(bytes).file;
+    if (other == null) {
+      if (mounted) snack(context, 'الملف التاني مش ملف قنوات db15 مقروء');
+      return;
+    }
+    final plan = planMerge(d.view, other);
+    if (plan == null) {
+      if (mounted) snack(context, 'الملفين بتخطيطين مختلفين — الدمج مش آمن');
+      return;
+    }
+    if (!plan.ok) {
+      if (mounted) snack(context, 'مفيش قناة في الملف التاني ترددها موجود هنا، فمفيش حاجة تتضاف');
+      return;
+    }
+    final name = picked.name;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        backgroundColor: kSurface,
+        title: const Text('أدمج الملفين؟', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+        content: Text(
+          'هيتضاف ${plan.added} قناة من ${plan.otherTv} قناة في «$name».\n'
+          '${plan.skipped > 0 ? 'وهيتساب ${plan.skipped} قناة لأن ترددها مش موجود في الملف ده — مش هنضيف ترددات جديدة.\n' : ''}'
+          'الترددات والأقمار مش بتتغيّر. الملف الأصلي مش بيتغيّر: الحفظ بيطلع نسخة جديدة، والدمج خطوة واحدة في التراجع.',
+          style: const TextStyle(fontSize: 11.5, height: 1.55),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('ادمج')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final done = d.applyMerge(plan, name);
+    if (!mounted) return;
+    setState(() {});
+    snack(context, done ? 'اتضاف ${plan.added} قناة — احفظ نسخة جديدة' : 'الدمج مشي غلط، مفيش حاجة اتغيرت');
+  }
+
+  /// مرحلة 4: ترتيب القنوات حسب التصنيفات — معاينة الأول، وبعدها الترتيب خطوة واحدة تتراجع.
+  Future<void> _catSheet() async {
+    final d = _d;
+    if (d == null) return;
+    final radio = _tab == 1;
+    var cats = catsLoad();
+    final res = await showModalBottomSheet<bool>(
+      context: context,
+      backgroundColor: kSurface,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
+      builder: (c) => StatefulBuilder(
+        builder: (c, ss) {
+          final v = d.view;
+          final n = v.chCount(radio: radio);
+          final counts = List<int>.filled(cats.length + 1, 0);
+          for (var i = 0; i < n; i++) {
+            counts[catIndexOf(v.chName(i, radio: radio), cats)]++;
+          }
+          return SafeArea(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(16, 12, 16, 12 + MediaQuery.of(c).viewInsets.bottom),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('رتّب حسب التصنيفات', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: Colors.white)),
+                  const SizedBox(height: 3),
+                  const Text('التصنيف بيتحدد من كلمة في اسم القناة، والأولوية من فوق لتحت. اللي مش مطابق بيفضل في الآخر بترتيبه الحالي.',
+                      style: TextStyle(fontSize: 10.5, color: kMuted, height: 1.45)),
+                  const SizedBox(height: 6),
+                  Flexible(
+                    child: ListView(
+                      shrinkWrap: true,
+                      children: [
+                        for (var i = 0; i < cats.length; i++)
+                          ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            title: Text('${i + 1}. ${cats[i].$1}',
+                                style: const TextStyle(fontSize: 12.5, color: Colors.white, fontWeight: FontWeight.w700)),
+                            subtitle: Text(cats[i].$2.join('، '),
+                                maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10, color: kMuted)),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text('${counts[i]}', style: TextStyle(fontSize: 11.5, color: kGold, fontWeight: FontWeight.w700)),
+                                IconButton(
+                                  tooltip: 'عدّل الكلمات',
+                                  icon: const Icon(Icons.edit_rounded, size: 16),
+                                  onPressed: () async {
+                                    final t = await askText(c, 'كلمات «${cats[i].$1}»', initial: cats[i].$2.join('، '), hint: 'بينهم فاصلة');
+                                    if (t == null) return;
+                                    final ws = [for (final w in t.split(RegExp(r'[،,]'))) if (w.trim().isNotEmpty) w.trim()];
+                                    cats[i] = (cats[i].$1, ws);
+                                    ss(() {});
+                                  },
+                                ),
+                                IconButton(
+                                  tooltip: 'قدّم',
+                                  icon: const Icon(Icons.arrow_upward_rounded, size: 16),
+                                  onPressed: i == 0
+                                      ? null
+                                      : () => ss(() {
+                                            final t = cats[i];
+                                            cats[i] = cats[i - 1];
+                                            cats[i - 1] = t;
+                                          }),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('من غير تصنيف', style: TextStyle(fontSize: 12, color: kMuted)),
+                          trailing: Text('${counts.last}', style: const TextStyle(fontSize: 11.5, color: kMuted)),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Row(
+                    children: [
+                      TextButton(
+                        onPressed: () => ss(() => cats = List.of(kCatDefaults)),
+                        child: const Text('رجّع الافتراضي', style: TextStyle(fontSize: 11)),
+                      ),
+                      const Spacer(),
+                      FilledButton.icon(
+                        onPressed: () => Navigator.pop(c, true),
+                        icon: const Icon(Icons.sort_rounded, size: 18),
+                        label: const Text('رتّب الملف', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    if (res != true) return;
+    await catsSave(cats);
+    final v = d.view;
+    final n = v.chCount(radio: radio);
+    final catOf = [for (var i = 0; i < n; i++) catIndexOf(v.chName(i, radio: radio), cats)];
+    final order = <int>[for (var i = 0; i < n; i++) i]
+      ..sort((a, b) => catOf[a] != catOf[b] ? catOf[a].compareTo(catOf[b]) : a.compareTo(b));
+    var willMove = 0;
+    for (var i = 0; i < n; i++) {
+      if (order[i] != i) willMove++;
+    }
+    if (willMove == 0) {
+      if (mounted) snack(context, 'الترتيب زي ما هو — مفيش قناة محتاجة تتحرك');
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        backgroundColor: kSurface,
+        title: const Text('أرتّب الملف؟', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+        content: Text(
+          'هيتغيّر ترتيب $willMove قناة من $n.\n'
+          'الأسماء والترددات والأقفال والمفضلة مش بتتغيّر — الترتيب بس.\n'
+          'الملف الأصلي مش بيتغيّر: الحفظ بيطلع نسخة جديدة، وتقدر ترجّع الترتيب بزرار تراجع.',
+          style: const TextStyle(fontSize: 11.5, height: 1.55),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('رتّب')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final moved = d.sortByCategory(cats, radio: radio);
+    if (!mounted) return;
+    setState(() {});
+    snack(context, moved == 0 ? 'مفيش تغيير' : 'اتحرك $moved قناة — الأصل ما اتغيرش، احفظ نسخة جديدة');
   }
 
   Widget _summary(BinFile v) {
