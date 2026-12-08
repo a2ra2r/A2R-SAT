@@ -72,6 +72,8 @@ jobs:
           flutter:
             uses-material-design: true
           dev_dependencies:
+            flutter_test:
+              sdk: flutter
             flutter_launcher_icons: ^0.14.4
           flutter_launcher_icons:
             android: true
@@ -82,53 +84,552 @@ jobs:
             min_sdk_android: 21
           EOF
 
-      - name: Multicast lock (نفس قناة A2R Home)
+      - name: Android native (multicast + صورة جوه صورة + ريموت الإشعار + الصوت + الاختصارات + التحديث) [HOME-SHARED]
         run: |
-          python3 - <<'PY3'
-          import os
-          p = 'android/app/src/main/kotlin/com/a2r/a2r_sat/MainActivity.kt'
-          os.makedirs(os.path.dirname(p), exist_ok=True)
-          open(p, 'w', encoding='utf-8').write('''package com.a2r.a2r_sat
-          
-          import android.content.Context
-          import android.net.wifi.WifiManager
+          set -e
+          D=android/app/src/main/kotlin/com/a2r/a2r_sat
+          mkdir -p "$D"
+          cat > "$D/MainActivity.kt" <<'KT_END'
+          package com.a2r.a2r_sat
+
+          import android.app.PictureInPictureParams
+          import android.content.Intent
+          import android.content.res.Configuration
+          import android.os.Build
+          import android.speech.RecognizerIntent
+          import android.util.Rational
+          import android.view.WindowManager
           import io.flutter.embedding.android.FlutterActivity
           import io.flutter.embedding.engine.FlutterEngine
           import io.flutter.plugin.common.MethodChannel
-          
+
+          // [HOME-SHARED] نفس MainActivity بتاع A2R Home (من غير الراوتر/مشاركة الشاشة/المشاركة) — قناة a2r/native
           class MainActivity : FlutterActivity() {
-              private var mc: WifiManager.MulticastLock? = null
-          
-              override fun configureFlutterEngine(engine: FlutterEngine) {
-                  super.configureFlutterEngine(engine)
-                  MethodChannel(engine.dartExecutor.binaryMessenger, "a2r/native").setMethodCallHandler { call, result ->
-            if (call.method == "multicastLock") {
-                val on = call.argument<Boolean>("on") ?: false
-                try {
-                    if (on) {
-                        if (mc == null) {
-                            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                            mc = wm.createMulticastLock("a2r-sat")
-                            mc?.setReferenceCounted(false)
-                            mc?.acquire()
-                        }
-                    } else {
-                        mc?.release()
-                        mc = null
-                    }
-                    result.success(true)
-                } catch (e: Exception) {
-                    result.error("lock", e.message, null)
-                }
-            } else {
-                result.notImplemented()
-            }
+              companion object {
+                  // القناة المفتوحة مع التطبيق (علشان زراير الإشعار تبعت للريسيفر على نفس الاتصال)
+                  var live: MethodChannel? = null
+              }
+
+              private var voiceResult: MethodChannel.Result? = null
+              private var pendingAction: String? = null
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  pendingAction = actionOf(intent)
+                  val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "a2r/native")
+                  live = ch
+                  ch.setMethodCallHandler { call, result ->
+                      try {
+                          when (call.method) {
+                              "askNotify" -> {
+                                  A2RNative.askPermissions(this)
+                                  result.success(true)
+                              }
+                              "askStorage" -> {
+                                  if (Build.VERSION.SDK_INT >= 23 && Build.VERSION.SDK_INT <= 28 && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                                      requestPermissions(arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), 8)
+                                  }
+                                  result.success(true)
+                              }
+                              "voice" -> {
+                                  if (voiceResult != null) {
+                                      result.success(null)
+                                  } else {
+                                      val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                          putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                                          putExtra(RecognizerIntent.EXTRA_LANGUAGE, call.argument<String>("lang") ?: "ar-EG")
+                                          putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                                          putExtra(RecognizerIntent.EXTRA_PROMPT, call.argument<String>("prompt") ?: "")
+                                      }
+                                      voiceResult = result
+                                      try {
+                                          startActivityForResult(i, 4711)
+                                      } catch (e: Exception) {
+                                          voiceResult = null
+                                          result.success(null)
+                                      }
+                                  }
+                              }
+                              "pinShortcut" -> result.success(A2RNative.pinShortcut(this, call.argument<String>("id") ?: "", call.argument<String>("label") ?: "", call.argument<String>("data") ?: ""))
+                              // صورة جوه صورة للمشغل
+                              "pip" -> {
+                                  if (Build.VERSION.SDK_INT >= 26) {
+                                      val w = (call.argument<Int>("w") ?: 16).coerceIn(1, 10000)
+                                      val h = (call.argument<Int>("h") ?: 9).coerceIn(1, 10000)
+                                      var r = Rational(w, h)
+                                      if (r.toFloat() > 2.39f) r = Rational(239, 100)
+                                      if (r.toFloat() < 0.42f) r = Rational(42, 100)
+                                      result.success(enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(r).build()))
+                                  } else {
+                                      result.success(false)
+                                  }
+                              }
+                              // إضاءة الشاشة للمشغل (-1 = العادية)
+                              "brightness" -> {
+                                  val v = (call.argument<Double>("v") ?: -1.0).toFloat()
+                                  val lp = window.attributes
+                                  lp.screenBrightness = if (v < 0f) WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE else v.coerceIn(0.01f, 1f)
+                                  window.attributes = lp
+                                  result.success(true)
+                              }
+                              "initialAction" -> {
+                                  val a = pendingAction
+                                  pendingAction = null
+                                  result.success(a)
+                              }
+                              else -> A2RNative.handle(this, call, result)
+                          }
+                      } catch (e: Exception) {
+                          result.success(false)
+                      }
+                  }
+              }
+
+              private fun actionOf(i: Intent?): String? =
+                  if (i != null && i.action == A2RNative.ACTION_CHANNEL) i.getStringExtra("ch") else null
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  val a = actionOf(intent) ?: return
+                  val ch = live
+                  if (ch != null) ch.invokeMethod("openChannel", a) else pendingAction = a
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 4711) {
+                      val r = voiceResult
+                      voiceResult = null
+                      val list = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                      r?.success(if (resultCode == RESULT_OK && list != null) ArrayList(list) else null)
+                  }
+              }
+
+              override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+                  super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+                  live?.invokeMethod("pipChanged", isInPictureInPictureMode)
+              }
+
+              override fun onDestroy() {
+                  live = null
+                  A2RNative.releaseLock()
+                  super.onDestroy()
+              }
+          }
+          KT_END
+          cat > "$D/A2RNative.kt" <<'KT_END'
+          // [HOME-SHARED] من A2RNative بتاع A2R Home (من غير المنبهات/الراوتر)
+          package com.a2r.a2r_sat
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlarmManager
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.content.BroadcastReceiver
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.pm.ShortcutInfo
+          import android.content.pm.ShortcutManager
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.ImageDecoder
+          import android.graphics.Matrix
+          import android.graphics.drawable.Icon
+          import android.media.ExifInterface
+          import android.media.MediaScannerConnection
+          import android.net.Uri
+          import android.net.wifi.WifiManager
+          import android.os.Build
+          import android.os.Environment
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.MediaStore
+          import android.webkit.MimeTypeMap
+          import io.flutter.FlutterInjector
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.embedding.engine.dart.DartExecutor
+          import io.flutter.plugin.common.MethodCall
+          import io.flutter.plugin.common.MethodChannel
+          import java.io.File
+          import java.io.FileInputStream
+          import java.io.FileOutputStream
+          import java.util.concurrent.CountDownLatch
+          import java.util.concurrent.TimeUnit
+
+          /** أوامر أندرويد المشتركة بين التطبيق والشغل اللي في الخلفية */
+          object A2RNative {
+              const val ACTION_CHANNEL = "com.a2r.sat.CHANNEL"
+              const val ACTION_KEY = "com.a2r.sat.KEY"
+              private var lock: WifiManager.MulticastLock? = null
+              private var nid = 100
+
+              /** أيقونة الإشعار: أبيض على شفاف (ic_stat_a2r) — ولو خطوة الأيقونة فشلت نرجع لأيقونة التطبيق */
+              fun smallIcon(ctx: Context): Int {
+                  val id = ctx.resources.getIdentifier("ic_stat_a2r", "drawable", ctx.packageName)
+                  if (id == 0) android.util.Log.w("A2R", "ic_stat_a2r missing -> fallback to app icon")
+                  return if (id != 0) id else ctx.applicationInfo.icon
+              }
+
+              /** أيقونة التطبيق الحقيقية بالألوان (بتظهر جوه الإشعار نفسه) — الأيقونة الصغيرة فوق لازم تبقى لون واحد (قاعدة أندرويد) */
+              private var bigIconCache: Bitmap? = null
+              fun largeIcon(ctx: Context): Bitmap? {
+                  bigIconCache?.let { return it }
+                  return try {
+                      val d = ctx.packageManager.getApplicationIcon(ctx.packageName)
+                      val px = (64 * ctx.resources.displayMetrics.density).toInt().coerceIn(64, 256)
+                      val bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+                      val c = android.graphics.Canvas(bmp)
+                      d.setBounds(0, 0, px, px)
+                      d.draw(c)
+                      bigIconCache = bmp
+                      bmp
+                  } catch (e: Exception) {
+                      null
+                  }
+              }
+
+              /** نفس الشكل لكل إشعارات التطبيق */
+              fun brand(ctx: Context, b: Notification.Builder): Notification.Builder {
+                  b.setSmallIcon(smallIcon(ctx)).setColor(0xFFE8B23E.toInt())
+                  largeIcon(ctx)?.let { b.setLargeIcon(it) }
+                  return b
+              }
+
+              fun handle(ctx: Context, call: MethodCall, result: MethodChannel.Result) {
+                  when (call.method) {
+                      "multicastLock" -> {
+                          val on = call.argument<Boolean>("on") ?: false
+                          if (on) {
+                              if (lock == null) {
+                                  val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                                  lock = wm.createMulticastLock("a2r-sat").apply { setReferenceCounted(false) }
+                              }
+                              lock?.acquire()
+                          } else {
+                              lock?.release()
+                          }
+                          result.success(true)
+                      }
+                      "openVideo" -> {
+                          val url = call.argument<String>("url") ?: ""
+                          val i = Intent(Intent.ACTION_VIEW).apply {
+                              setDataAndType(Uri.parse(url), "video/*")
+                              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          }
+                          ctx.startActivity(Intent.createChooser(i, "افتح بـ").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                          result.success(true)
+                      }
+                      "remoteNotif" -> {
+                          val on = call.argument<Boolean>("on") ?: false
+                          if (on && Build.VERSION.SDK_INT >= 23) remoteNotif(ctx, call.argument<String>("title") ?: "الريسيفر") else {
+                              val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                              nm.cancel(REMOTE_ID)
+                          }
+                          result.success(true)
+                      }
+                      "deviceModel" -> {
+                          val man = (Build.MANUFACTURER ?: "").trim()
+                          val mod = (Build.MODEL ?: "").trim()
+                          result.success(if (man.isEmpty() || mod.lowercase().startsWith(man.lowercase())) mod else "$man $mod")
+                      }
+                      "saveDownload" -> {
+                          val src = call.argument<String>("src") ?: ""
+                          val name = call.argument<String>("name") ?: "file"
+                          Thread {
+                              val r = saveDownload(ctx, src, name)
+                              Handler(Looper.getMainLooper()).post { result.success(r) }
+                          }.start()
+                      }
+                      "notifyFile" -> {
+                          notifyFile(ctx, call.argument<String>("title") ?: "", call.argument<String>("body") ?: "",
+                              call.argument<String>("uri") ?: "", call.argument<String>("mime") ?: "*/*")
+                          result.success(true)
+                      }
+                      "openUri" -> result.success(openUri(ctx, call.argument<String>("uri") ?: "", call.argument<String>("mime") ?: "*/*"))
+                      // ---- التحديث من جوه التطبيق (GitHub Releases) ----
+                      "updCacheDir" -> {
+                          val d = ctx.externalCacheDir ?: ctx.cacheDir
+                          result.success(d.absolutePath)
+                      }
+                      "updCanInstall" -> {
+                          if (Build.VERSION.SDK_INT >= 26) result.success(ctx.packageManager.canRequestPackageInstalls()) else result.success(true)
+                      }
+                      "updOpenUnknownSources" -> {
+                          try {
+                              if (Build.VERSION.SDK_INT >= 26) {
+                                  ctx.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + ctx.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                              }
+                              result.success(true)
+                          } catch (e: Exception) {
+                              result.success(false)
+                          }
+                      }
+                      "updInstall" -> {
+                          val path = call.argument<String>("path") ?: ""
+                          try {
+                              val f = File(path)
+                              val i = Intent(Intent.ACTION_VIEW)
+                              if (Build.VERSION.SDK_INT >= 24) {
+                                  val u = androidx.core.content.FileProvider.getUriForFile(ctx, ctx.packageName + ".a2r_updprovider", f)
+                                  i.setDataAndType(u, "application/vnd.android.package-archive")
+                                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                              } else {
+                                  f.setReadable(true, false)
+                                  i.setDataAndType(Uri.fromFile(f), "application/vnd.android.package-archive")
+                              }
+                              i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                              ctx.startActivity(i)
+                              result.success(true)
+                          } catch (e: Exception) {
+                              result.error("install", e.message, null)
+                          }
+                      }
+                      else -> result.notImplemented()
+                  }
+              }
+
+              // ---- v2.0: ملفات جاية من A2R PC → Download/A2R
+              fun mimeOf(name: String): String {
+                  val ext = name.substringAfterLast('.', "").lowercase()
+                  return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+              }
+
+              private fun uniqueFile(dir: File, name: String): File {
+                  var f = File(dir, name)
+                  if (!f.exists()) return f
+                  val dot = name.lastIndexOf('.')
+                  val stem = if (dot > 0) name.substring(0, dot) else name
+                  val ext = if (dot > 0) name.substring(dot) else ""
+                  var i = 1
+                  while (true) {
+                      f = File(dir, "$stem ($i)$ext")
+                      if (!f.exists()) return f
+                      i++
+                  }
+              }
+
+              /** أندرويد 10+: MediaStore (من غير صلاحيات). أقدم: Download/A2R العام لو فيه صلاحية، وإلا فولدر التطبيق */
+              fun saveDownload(ctx: Context, src: String, name: String): Map<String, Any?> {
+                  val mime = mimeOf(name)
+                  val f = File(src)
+                  try {
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          val cr = ctx.contentResolver
+                          val v = ContentValues().apply {
+                              put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                              put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                              put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/A2R")
+                              put(MediaStore.MediaColumns.IS_PENDING, 1)
+                          }
+                          val uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) ?: return mapOf("ok" to false, "err" to "insert")
+                          try {
+                              val out = cr.openOutputStream(uri) ?: throw java.io.IOException("no stream")
+                              out.use { o -> FileInputStream(f).use { it.copyTo(o, 256 * 1024) } }
+                              cr.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+                          } catch (e: Exception) {
+                              try { cr.delete(uri, null, null) } catch (x: Exception) {}
+                              throw e
+                          }
+                          return mapOf("ok" to true, "uri" to uri.toString(), "path" to "", "mime" to mime)
+                      }
+                      val granted = ctx.checkPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE, android.os.Process.myPid(), android.os.Process.myUid()) == PackageManager.PERMISSION_GRANTED
+                      val dir = if (granted) File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "A2R")
+                          else File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: ctx.filesDir, "A2R")
+                      dir.mkdirs()
+                      val out = uniqueFile(dir, name)
+                      FileInputStream(f).use { i -> FileOutputStream(out).use { i.copyTo(it, 256 * 1024) } }
+                      var uri = ""
+                      if (granted) {
+                          val latch = CountDownLatch(1)
+                          MediaScannerConnection.scanFile(ctx, arrayOf(out.absolutePath), arrayOf(mime)) { _, u ->
+                              if (u != null) uri = u.toString()
+                              latch.countDown()
+                          }
+                          latch.await(5, TimeUnit.SECONDS)
+                      }
+                      return mapOf("ok" to true, "uri" to uri, "path" to out.absolutePath, "mime" to mime)
+                  } catch (e: Exception) {
+                      android.util.Log.w("A2R", "saveDownload $e")
+                      return mapOf("ok" to false, "err" to "$e")
+                  }
+              }
+
+              private fun viewIntent(ctx: Context, uri: String, mime: String): Intent {
+                  val i = Intent(Intent.ACTION_VIEW).apply {
+                      setDataAndType(Uri.parse(uri), mime)
+                      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                  }
+                  val direct = try { i.resolveActivity(ctx.packageManager) != null } catch (e: Exception) { false }
+                  return if (direct) i else Intent.createChooser(i, "افتح بـ").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+              }
+
+              fun openUri(ctx: Context, uri: String, mime: String): Boolean {
+                  if (uri.isEmpty()) return false
+                  return try {
+                      ctx.startActivity(viewIntent(ctx, uri, mime))
+                      true
+                  } catch (e: Exception) {
+                      false
+                  }
+              }
+
+              /** «وصلك ملف من الكمبيوتر» — الدوسة بتفتح الملف نفسه */
+              fun notifyFile(ctx: Context, title: String, body: String, uri: String, mime: String) {
+                  val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      nm.createNotificationChannel(NotificationChannel("files", "ملفات A2R-SAT", NotificationManager.IMPORTANCE_DEFAULT))
+                  }
+                  val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(ctx, "files") else Notification.Builder(ctx)
+                  val id = nid++
+                  val pi = if (uri.isEmpty()) openApp(ctx) else
+                      PendingIntent.getActivity(ctx, 9000 + (id % 500), viewIntent(ctx, uri, mime), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                  brand(ctx, b)
+                      .setContentTitle(title)
+                      .setContentText(body)
+                      .setStyle(Notification.BigTextStyle().bigText(body))
+                      .setContentIntent(pi)
+                      .setAutoCancel(true)
+                  nm.notify(id, b.build())
+              }
+
+              fun releaseLock() {
+                  try { lock?.release() } catch (e: Exception) {}
+              }
+
+              fun askPermissions(a: Activity) {
+                  val want = mutableListOf<String>()
+                  if (Build.VERSION.SDK_INT >= 33 && a.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                      want.add(Manifest.permission.POST_NOTIFICATIONS)
+                  }
+                  if (want.isNotEmpty() && Build.VERSION.SDK_INT >= 23) a.requestPermissions(want.toTypedArray(), 7)
+              }
+
+              private fun openApp(ctx: Context): PendingIntent {
+                  val i = Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                  return PendingIntent.getActivity(ctx, 1, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+              }
+
+              const val REMOTE_ID = 77
+
+              private fun keyAction(ctx: Context, key: Int, icon: Int, title: String): Notification.Action {
+                  val i = Intent(ctx, A2RKeyReceiver::class.java).setAction(ACTION_KEY).putExtra("key", key)
+                  val pi = PendingIntent.getBroadcast(ctx, 6000 + key, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                  return Notification.Action.Builder(Icon.createWithResource(ctx, icon), title, pi).build()
+              }
+
+              /** ريموت في الإشعارات: قناة −/+ ، صوت −/+ ، كتم */
+              fun remoteNotif(ctx: Context, title: String) {
+                  val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      nm.createNotificationChannel(NotificationChannel("remote", "ريموت الريسيفر", NotificationManager.IMPORTANCE_LOW))
+                  }
+                  val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(ctx, "remote") else Notification.Builder(ctx)
+                  brand(ctx, b)
+                      .setContentTitle(title)
+                      .setContentText("ريموت سريع")
+                      .setOngoing(true)
+                      .setShowWhen(false)
+                      .setContentIntent(openApp(ctx))
+                      .addAction(keyAction(ctx, 70, android.R.drawable.ic_media_previous, "CH−"))
+                      .addAction(keyAction(ctx, 69, android.R.drawable.ic_media_next, "CH+"))
+                      .addAction(keyAction(ctx, 36, android.R.drawable.arrow_down_float, "VOL−"))
+                      .addAction(keyAction(ctx, 35, android.R.drawable.arrow_up_float, "VOL+"))
+                      .addAction(keyAction(ctx, 23, android.R.drawable.ic_lock_silent_mode, "كتم"))
+                      .setStyle(Notification.MediaStyle().setShowActionsInCompactView(0, 1, 4))
+                  nm.notify(REMOTE_ID, b.build())
+              }
+
+              fun pinShortcut(a: Activity, id: String, label: String, data: String): Boolean {
+                  if (Build.VERSION.SDK_INT < 26) return false
+                  val sm = a.getSystemService(ShortcutManager::class.java) ?: return false
+                  if (!sm.isRequestPinShortcutSupported) return false
+                  val i = Intent(a, MainActivity::class.java).setAction(ACTION_CHANNEL).putExtra("ch", data)
+                      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                  val info = ShortcutInfo.Builder(a, "ch_$id")
+                      .setShortLabel(if (label.length > 24) label.substring(0, 24) else label.ifEmpty { "قناة" })
+                      .setIcon(Icon.createWithResource(a, a.applicationInfo.icon))
+                      .setIntent(i)
+                      .build()
+                  return sm.requestPinShortcut(info, null)
+              }
+          }
+
+          /** بيشغّل كود دارت (a2rBgMain) في الخلفية لشغلانة واحدة وبعدين يقفل */
+          object A2RBg {
+              fun run(ctx: Context, task: String, pending: BroadcastReceiver.PendingResult?) {
+                  val app = ctx.applicationContext
+                  val main = Handler(Looper.getMainLooper())
+                  main.post {
+                      var engine: FlutterEngine? = null
+                      var finished = false
+                      var released = false
+                      // أندرويد مش بيستنى الـ receiver كتير: نسيبه بعد 9 ثواني والمحرك يكمل لحد 50 ثانية
+                      val release = {
+                          if (!released) {
+                              released = true
+                              try { pending?.finish() } catch (e: Exception) {}
+                          }
+                      }
+                      val finish = {
+                          if (!finished) {
+                              finished = true
+                              try { engine?.destroy() } catch (e: Exception) {}
+                              release()
+                          }
+                      }
+                      main.postDelayed({ release() }, 9000)
+                      try {
+                          val loader = FlutterInjector.instance().flutterLoader()
+                          loader.startInitialization(app)
+                          loader.ensureInitializationComplete(app, null)
+                          val eng = FlutterEngine(app)
+                          engine = eng
+                          MethodChannel(eng.dartExecutor.binaryMessenger, "a2r/native").setMethodCallHandler { call, result ->
+                              try {
+                                  when (call.method) {
+                                      "bgTask" -> result.success(task)
+                                      "bgDone" -> {
+                                          result.success(true)
+                                          main.post { finish() }
+                                      }
+                                      "askNotify", "askStorage", "voice", "pinShortcut", "initialAction", "pip", "brightness" -> result.success(null)
+                                      else -> A2RNative.handle(app, call, result)
+                                  }
+                              } catch (e: Exception) {
+                                  result.success(false)
+                              }
+                          }
+                          eng.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint(loader.findAppBundlePath(), "a2rBgMain"))
+                          // أمان: لو دارت مخلصش في 50 ثانية نقفل
+                          main.postDelayed({ finish() }, 50000)
+                      } catch (e: Exception) {
+                          finish()
+                      }
                   }
               }
           }
-          ''')
-          print('MainActivity written')
-          PY3
+
+          /** زراير ريموت الإشعار: لو التطبيق مفتوح بتروح على نفس الاتصال، ولو لأ اتصال قصير من محرك في الخلفية */
+          class A2RKeyReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  if (intent.action != A2RNative.ACTION_KEY) return
+                  val key = intent.getIntExtra("key", 0)
+                  val ch = MainActivity.live
+                  if (ch != null) {
+                      ch.invokeMethod("notifKey", key)
+                  } else {
+                      A2RBg.run(context, "{\"type\":\"key\",\"key\":$key}", goAsync())
+                  }
+              }
+          }
+          KT_END
+          ls -l "$D"
 
       - name: Manifest (اسم التطبيق والصلاحيات)
         run: |
@@ -144,9 +645,34 @@ jobs:
               return t[:-1] + ' android:label="A2R-SAT">'
           s = re.sub(r'<activity\b[^>]*>', _lab, s, count=1)
           perms = ''.join('    <uses-permission android:name="android.permission.%s"/>\n' % x for x in [
-              'INTERNET', 'ACCESS_NETWORK_STATE', 'ACCESS_WIFI_STATE', 'CHANGE_WIFI_MULTICAST_STATE'])
+              'INTERNET', 'ACCESS_NETWORK_STATE', 'ACCESS_WIFI_STATE', 'CHANGE_WIFI_MULTICAST_STATE',
+              'POST_NOTIFICATIONS', 'REQUEST_INSTALL_PACKAGES'])
+          # حفظ التسجيلات في Download/A2R — أندرويد 9 وأقدم بس (10+ بيستخدم MediaStore من غير صلاحية)
+          perms += '    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>\n'
           s = s.replace('<application', perms + '    <queries><intent><action android:name="android.intent.action.VIEW"/><data android:scheme="https"/></intent></queries>\n    <application android:usesCleartextTraffic="true"', 1)
+          # [HOME-SHARED] صورة جوه صورة لمشغل القنوات
+          s, npip = re.subn(r'(<activity\b[^>]*?android:name="\.MainActivity")', r'\1\n            android:supportsPictureInPicture="true"', s, count=1)
+          assert npip == 1, 'MainActivity activity tag not found for PiP'
+          assert s.count('</application>') == 1
+          # زراير ريموت الإشعار + FileProvider لملف التحديث (كاش التطبيق بس)
+          extra = ('        <receiver android:name="com.a2r.a2r_sat.A2RKeyReceiver" android:exported="false"/>\n'
+                   '        <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.a2r_updprovider" android:exported="false" android:grantUriPermissions="true">\n'
+                   '            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/a2r_upd_paths"/>\n'
+                   '        </provider>\n')
+          s = s.replace('</application>', extra + '    </application>', 1)
           open(p, 'w', encoding='utf-8').write(s)
+          import os, glob
+          resdir = os.path.join(os.path.dirname(p), 'res')
+          os.makedirs(os.path.join(resdir, 'xml'), exist_ok=True)
+          open(os.path.join(resdir, 'xml', 'a2r_upd_paths.xml'), 'w', encoding='utf-8').write(
+              '<?xml version="1.0" encoding="utf-8"?>\n<paths>\n'
+              '    <external-cache-path name="upd_ext" path="."/>\n'
+              '    <cache-path name="upd_int" path="."/>\n'
+              '</paths>\n')
+          gk = glob.glob('android/app/build.gradle.kts')
+          assert gk, 'build.gradle.kts not found (FileProvider dependency)'
+          with open(gk[0], 'a', encoding='utf-8') as g:
+              g.write('\ndependencies {\n    implementation("androidx.core:core:1.13.1")\n}\n')
           print(s)
           PY
 
@@ -169,9 +695,9 @@ jobs:
           A2R_SIGN_SECRET: ${{ secrets.A2R_SIGN_SECRET }}
         run: |
           if [ ${#A2R_SIGN_SECRET} -lt 12 ]; then
-            echo "::warning title=التوقيع::مفيش Secret اسمه A2R_SIGN_SECRET (أو أقصر من 12 حرف) — النسخة دي متوقعة بمفتاح مؤقت وهتتطلب مسح التطبيق القديم"
-            echo "### ⚠️ التوقيع: مفتاح مؤقت (ضيف Secret اسمه A2R_SIGN_SECRET علشان التوقيع يثبت)" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            echo "::error title=التوقيع::مفيش Secret اسمه A2R_SIGN_SECRET (أو أقصر من 12 حرف) — البناء وقف ومفيش نسخة اتنشرت. نسخة بمفتاح مؤقت كانت هتتطلب مسح التطبيق القديم. ضيف الـ Secret من Settings ← Secrets and variables ← Actions وابني تاني."
+            echo "### ❌ التوقيع: مفيش A2R_SIGN_SECRET — البناء وقف ومفيش Release اتعمل" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
           KS_DIR="$RUNNER_TEMP/a2rks"
           mkdir -p "$KS_DIR"
