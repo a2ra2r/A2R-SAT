@@ -54,12 +54,62 @@ jobs:
             file_picker: 13.4.1
             path_provider: 2.1.5
             archive: 4.7.1
+            url_launcher: 6.3.2
+            xml: ^7.2.0
           dependency_overrides:
             path_provider_android: 2.2.23
             shared_preferences_android: 2.4.23
           flutter:
             uses-material-design: true
           EOF
+
+      - name: Multicast lock (نفس قناة A2R Home)
+        run: |
+          python3 - <<'PY3'
+          import os
+          p = 'android/app/src/main/kotlin/com/a2r/a2r_sat/MainActivity.kt'
+          os.makedirs(os.path.dirname(p), exist_ok=True)
+          open(p, 'w', encoding='utf-8').write('''package com.a2r.a2r_sat
+          
+          import android.content.Context
+          import android.net.wifi.WifiManager
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+          
+          class MainActivity : FlutterActivity() {
+              private var mc: WifiManager.MulticastLock? = null
+          
+              override fun configureFlutterEngine(engine: FlutterEngine) {
+                  super.configureFlutterEngine(engine)
+                  MethodChannel(engine.dartExecutor.binaryMessenger, "a2r/native").setMethodCallHandler { call, result ->
+            if (call.method == "multicastLock") {
+                val on = call.argument<Boolean>("on") ?: false
+                try {
+                    if (on) {
+                        if (mc == null) {
+                            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                            mc = wm.createMulticastLock("a2r-sat")
+                            mc?.setReferenceCounted(false)
+                            mc?.acquire()
+                        }
+                    } else {
+                        mc?.release()
+                        mc = null
+                    }
+                    result.success(true)
+                } catch (e: Exception) {
+                    result.error("lock", e.message, null)
+                }
+            } else {
+                result.notImplemented()
+            }
+                  }
+              }
+          }
+          ''')
+          print('MainActivity written')
+          PY3
 
       - name: Manifest (اسم التطبيق والصلاحيات)
         run: |
@@ -70,7 +120,7 @@ jobs:
           s = re.sub(r'android:label="[^"]*"', 'android:label="A2R-SAT"', s, count=1)
           perms = ''.join('    <uses-permission android:name="android.permission.%s"/>\n' % x for x in [
               'INTERNET', 'ACCESS_NETWORK_STATE', 'ACCESS_WIFI_STATE', 'CHANGE_WIFI_MULTICAST_STATE'])
-          s = s.replace('<application', perms + '    <application android:usesCleartextTraffic="true"', 1)
+          s = s.replace('<application', perms + '    <queries><intent><action android:name="android.intent.action.VIEW"/><data android:scheme="https"/></intent></queries>\n    <application android:usesCleartextTraffic="true"', 1)
           open(p, 'w', encoding='utf-8').write(s)
           print(s)
           PY
@@ -273,13 +323,6 @@ jobs:
             fi
             echo "- توقيع A2R-SAT.apk: \`$GOT\`" >> "$GITHUB_STEP_SUMMARY"
           fi
-
-      - name: Upload APK (Artifacts)
-        uses: actions/upload-artifact@v4
-        with:
-          name: A2R-SAT-1.0.${{ github.run_number }}
-          path: |
-            A2R-SAT.apk
 
       - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
