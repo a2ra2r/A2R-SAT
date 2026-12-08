@@ -4,6 +4,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:io' as dio;
 import 'dart:math';
 
 import 'package:archive/archive_io.dart';
@@ -694,7 +695,8 @@ class Card2 extends StatelessWidget {
   final EdgeInsets pad;
   final Color? color;
   final VoidCallback? onTap;
-  const Card2({super.key, required this.child, this.pad = const EdgeInsets.symmetric(horizontal: 12, vertical: 11), this.color, this.onTap});
+  final VoidCallback? onLongPress;
+  const Card2({super.key, required this.child, this.pad = const EdgeInsets.symmetric(horizontal: 12, vertical: 11), this.color, this.onTap, this.onLongPress});
 
   @override
   Widget build(BuildContext context) {
@@ -707,11 +709,11 @@ class Card2 extends StatelessWidget {
       ),
       child: child,
     );
-    if (onTap == null) return body;
+    if (onTap == null && onLongPress == null) return body;
     return Material(
       color: Colors.transparent,
       borderRadius: BorderRadius.circular(17),
-      child: InkWell(borderRadius: BorderRadius.circular(17), onTap: onTap, child: body),
+      child: InkWell(borderRadius: BorderRadius.circular(17), onTap: onTap, onLongPress: onLongPress, child: body),
     );
   }
 }
@@ -3288,7 +3290,13 @@ Future<void> openLibInEditor(BuildContext c, LibFile f) async {
   } catch (_) {
     binOk = false;
   }
-  if (!_libIsJson(bytes) && !binOk) {
+  var cdxOk = false;
+  try {
+    cdxOk = CdxFile.open(bytes).file != null;
+  } catch (_) {
+    cdxOk = false;
+  }
+  if (!_libIsJson(bytes) && !binOk && !cdxOk) {
     snack(c, 'النوع ده مفيش له محرر في النسخة دي (${f.isChannels ? 'قنوات' : 'سوفت'}) — تقدر تحفظه على الموبايل أو تشاركه.');
     return;
   }
@@ -5558,6 +5566,474 @@ class _SatsPageState extends State<SatsPage> with SingleTickerProviderStateMixin
 
 
 /// تخطيط الملف: مقاسات السجلات وبداية منطقة الأقمار.
+// ================= GX CDX (GXDatabase) =================
+// ملف قنوات من نوع CDX: هيدر 64 بايت + داتا مضغوطة zlib.
+// الداتا فيها: جدول أقمار، قسم ترددات، سجلات قنوات كل واحد بينتهي بـ 55 55 00 00،
+// وبعدهم بلوك المجموعات والإعدادات. التعديل المسموح هنا هو اسم القناة بس،
+// وبيتم جوه حقل الاسم نفسه من غير ما طول السجل يتغير.
+// الملف الأصلي ما بيتلمسش: الحفظ بيطلع نسخة جديدة.
+
+// ===== CP1256 (نفس جدول التطبيق) =====
+const List<int> kCdxCp1256Hi = [
+  0x20AC, 0x067E, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0679, 0x2039, 0x0152, 0x0686, 0x0698, 0x0688,
+  0x06AF, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x06A9, 0x2122, 0x0691, 0x203A, 0x0153, 0x200C, 0x200D, 0x06BA,
+  0x00A0, 0x060C, 0x00A2, 0x00A3, 0x00A4, 0x00A5, 0x00A6, 0x00A7, 0x00A8, 0x00A9, 0x06BE, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x00AF,
+  0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x00B4, 0x00B5, 0x00B6, 0x00B7, 0x00B8, 0x00B9, 0x061B, 0x00BB, 0x00BC, 0x00BD, 0x00BE, 0x061F,
+  0x06C1, 0x0621, 0x0622, 0x0623, 0x0624, 0x0625, 0x0626, 0x0627, 0x0628, 0x0629, 0x062A, 0x062B, 0x062C, 0x062D, 0x062E, 0x062F,
+  0x0630, 0x0631, 0x0632, 0x0633, 0x0634, 0x0635, 0x0636, 0x00D7, 0x0637, 0x0638, 0x0639, 0x063A, 0x0640, 0x0641, 0x0642, 0x0643,
+  0x00E0, 0x0644, 0x00E2, 0x0645, 0x0646, 0x0647, 0x0648, 0x00E7, 0x00E8, 0x00E9, 0x00EA, 0x00EB, 0x0649, 0x064A, 0x00EE, 0x00EF,
+  0x064B, 0x064C, 0x064D, 0x064E, 0x00F4, 0x064F, 0x0650, 0x00F7, 0x0651, 0x00F9, 0x0652, 0x00FB, 0x00FC, 0x200E, 0x200F, 0x06D2,
+];
+
+final Map<int, int> _cp1256Rev = () {
+  final m = <int, int>{};
+  for (var i = 0; i < 0x80; i++) {
+    m[i] = i;
+  }
+  for (var i = 0; i < kCdxCp1256Hi.length; i++) {
+    m.putIfAbsent(kCdxCp1256Hi[i], () => 0x80 + i);
+  }
+  return m;
+}();
+
+/// فك اسم: 0x01 لاتيني (بايت = حرف)، 0x06 عربي (CP1256)، 0 = من غير علامة.
+/// بيشيل التطويل (U+0640) اللي في آخر الاسم — تعبئة الحقل بتطلع تطويل.
+/// بايت التطويل في ترميز CP1256 اللي بيستخدمه ملف CDX.
+const int kCdxTatweel = 0xDC;
+
+String stripTatweel(String s) {
+  var e = s.length;
+  while (e > 0 && s.codeUnitAt(e - 1) == 0x0640) {
+    e--;
+  }
+  return e == s.length ? s : s.substring(0, e);
+}
+
+String cdxDecode(List<int> bytes, int tag) {
+  if (tag == 1) return stripTatweel(String.fromCharCodes(bytes));
+  return stripTatweel(String.fromCharCodes([for (final x in bytes) x < 0x80 ? x : kCdxCp1256Hi[x - 0x80]]));
+}
+
+/// ترميز اسم بترميز الحقل. بيرجع null لو فيه حرف مش موجود في الترميز ده.
+List<int>? cdxEncode(String text, int tag) {
+  final out = <int>[];
+  for (final c in text.codeUnits) {
+    if (c < 0x80) {
+      out.add(c);
+    } else if (tag == 1) {
+      if (c > 0xFF) return null;
+      out.add(c);
+    } else {
+      final b = _cp1256Rev[c];
+      if (b == null) return null;
+      out.add(b);
+    }
+  }
+  return out;
+}
+
+bool _isText(int b) => b == 0x20 || (b >= 0x21 && b <= 0x7e) || b >= 0x80;
+
+int _a4(int n) => (n + 3) & ~3;
+
+class CdxChan {
+  final int index;
+  final bool radio;
+  final int fieldOff;
+  final int fieldLen;
+  final int tag;
+  final int recStart;
+  final int recEnd;
+  String name;
+  CdxChan(this.index, this.radio, this.fieldOff, this.fieldLen, this.tag, this.recStart, this.recEnd, this.name);
+  int get cap => fieldLen - (tag == 0 ? 0 : 1);
+  int get textOff => fieldOff + (tag == 0 ? 0 : 1);
+}
+
+class CdxTp {
+  final int index;
+  final int freq;
+  final int sym;
+  final int satIdx;
+  final int flags;
+  CdxTp(this.index, this.freq, this.sym, this.satIdx, this.flags);
+}
+
+class CdxSat {
+  final int index;
+  final String name;
+  CdxSat(this.index, this.name);
+}
+
+class CdxOpen {
+  final CdxFile? file;
+  final String? error;
+  CdxOpen(this.file, this.error);
+}
+
+class CdxFile {
+  final Uint8List container;
+  final Uint8List payload;
+  final String ver;
+  final int satsN, tpsN, tvN, radN, satSz;
+  final int sizeAdj;
+  final List<CdxChan> chans;
+  final List<CdxTp> tps;
+  final List<CdxSat> sats;
+  final bool lastOpenEnded;
+
+  CdxFile._(this.container, this.payload, this.ver, this.satsN, this.tpsN, this.tvN, this.radN, this.satSz,
+      this.sizeAdj, this.chans, this.tps, this.sats, this.lastOpenEnded);
+
+  int get total => tvN + radN;
+  List<CdxChan> get tv => [for (final c in chans) if (!c.radio) c];
+  List<CdxChan> get radio => [for (final c in chans) if (c.radio) c];
+
+  static int u16(Uint8List b, int o) => b[o] | (b[o + 1] << 8);
+  static int u32(Uint8List b, int o) => b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24);
+
+  /// اسم الحقل: ترتيب الاسم (tag? + نص) مع حشو أصفار لحد حدود 4.
+  /// بندور على أطول طول بيخلّي الحشو كله أصفار والباقي من السجل مضاعف 4.
+  static List<int>? _fieldAt(Uint8List p, int start, int limit, {required bool needTail}) {
+    final tag = (p[start] >= 1 && p[start] <= 15) ? p[start] : 0;
+    final t0 = start + (tag == 0 ? 0 : 1);
+    var i = t0;
+    while (i < limit && p[i] != 0 && _isText(p[i])) {
+      i++;
+    }
+    for (var len = i - t0; len >= 1; len--) {
+      final flen = _a4((tag == 0 ? 0 : 1) + len);
+      final fe = start + flen;
+      if (fe > limit) continue;
+      var padOk = true;
+      for (var j = t0 + len; j < fe; j++) {
+        if (p[j] != 0) {
+          padOk = false;
+          break;
+        }
+      }
+      if (!padOk) continue;
+      if (needTail) {
+        final rest = limit - fe;
+        if (rest < 0 || rest % 4 != 0) continue;
+      }
+      return [tag, len, flen];
+    }
+    return null;
+  }
+
+  static CdxOpen open(Uint8List b) {
+    if (b.length < 80) return CdxOpen(null, 'الملف أصغر من إنه يكون ملف CDX (${b.length} بايت).');
+    if (b[0] != 0x43 || b[1] != 0x44 || b[2] != 0x58 || b[3] != 0x00) {
+      return CdxOpen(null, 'مش ملف GX CDX: البداية مش CDX.');
+    }
+    var vEnd = 4;
+    while (vEnd < 28 && b[vEnd] != 0) {
+      vEnd++;
+    }
+    final ver = String.fromCharCodes(b.sublist(4, vEnd));
+    if (!ver.startsWith('GXDatabaseV')) {
+      return CdxOpen(null, 'النسخة "$ver" مش معروفة، فمش هنعدّل فيها.');
+    }
+    final sizeField = u32(b, 28);
+    final compSize = u32(b, 56);
+    if (compSize != b.length - 64) {
+      return CdxOpen(null, 'حجم الجزء المضغوط في الهيدر ($compSize) مش مطابق للملف (${b.length - 64}).');
+    }
+    Uint8List pay;
+    try {
+      pay = Uint8List.fromList(dio.ZLibDecoder().convert(b.sublist(64)));
+    } catch (_) {
+      return CdxOpen(null, 'الجزء المضغوط مش zlib سليم.');
+    }
+    var adj = -1;
+    if (sizeField == pay.length) {
+      adj = 0;
+    } else if (sizeField == pay.length + 24) {
+      adj = 24;
+    } else {
+      return CdxOpen(null, 'حجم البيانات في الهيدر ($sizeField) مش مطابق للمفكوك (${pay.length}).');
+    }
+    final satsN = u16(b, 32), tpsN = u16(b, 34), tvN = u16(b, 36), radN = u16(b, 38), satSz = u16(b, 40);
+    if (satSz != 28) return CdxOpen(null, 'حجم سجل القمر $satSz مش 28، فالتخطيط مختلف عن اللي اتعمل عليه.');
+    final n = tvN + radN;
+    if (n < 1) return CdxOpen(null, 'الملف بيقول إن فيه صفر قنوات.');
+
+    // علامات نهاية السجلات
+    final marks = <int>[];
+    for (var i = 0; i + 4 <= pay.length; i++) {
+      if (pay[i] == 0x55 && pay[i + 1] == 0x55 && pay[i + 2] == 0 && pay[i + 3] == 0) {
+        marks.add(i);
+        i += 3;
+      }
+    }
+    if (marks.length != n) {
+      return CdxOpen(null, 'عدد علامات نهاية السجلات (${marks.length}) مش مطابق لعدد القنوات في الهيدر ($n).');
+    }
+
+    // مكان اسم القناة جوه السجل: ثابت في الملف، بنستنتجه من السجلات نفسها.
+    var bestOff = -1, bestCount = -1;
+    for (var off = 24; off <= 48; off++) {
+      var c = 0;
+      for (var k = 0; k + 1 < marks.length; k++) {
+        final s = marks[k] + 4, e = marks[k + 1] + 4;
+        if (s + off + 4 > e) continue;
+        if (_fieldAt(pay, s + off, e - 4, needTail: true) != null) c++;
+      }
+      if (c > bestCount) {
+        bestCount = c;
+        bestOff = off;
+      }
+    }
+    if (bestOff < 0 || bestCount != n - 1) {
+      return CdxOpen(null, 'مقدرتش أحدد مكان اسم القناة في كل سجل (نجح $bestCount من ${n - 1}).');
+    }
+
+    final chans = <CdxChan>[];
+    for (var k = 0; k + 1 < marks.length; k++) {
+      final s = marks[k] + 4, e = marks[k + 1] + 4;
+      final f = _fieldAt(pay, s + bestOff, e - 4, needTail: true);
+      if (f == null) return CdxOpen(null, 'سجل قناة رقم ${k + 1} مش مفهوم، فمش هنعدّل في الملف.');
+      final tag = f[0], len = f[1], flen = f[2];
+      final name = cdxDecode(pay.sublist(s + bestOff + (tag == 0 ? 0 : 1), s + bestOff + (tag == 0 ? 0 : 1) + len), tag);
+      chans.add(CdxChan(k, k >= tvN, s + bestOff, flen, tag, s, e, name));
+    }
+    // السجل الأخير مالوش علامة نهاية — بس حقل الاسم بتاعه بيبدأ بنفس الإزاحة.
+    final lastStart = marks[marks.length - 1] + 4;
+    final lf = _fieldAt(pay, lastStart + bestOff, pay.length, needTail: false);
+    if (lf == null) return CdxOpen(null, 'آخر سجل قناة مش مفهوم، فمش هنعدّل في الملف.');
+    final ltag = lf[0], llen = lf[1], lflen = lf[2];
+    final lname = cdxDecode(pay.sublist(lastStart + bestOff + (ltag == 0 ? 0 : 1), lastStart + bestOff + (ltag == 0 ? 0 : 1) + llen), ltag);
+    chans.add(CdxChan(n - 1, (n - 1) >= tvN, lastStart + bestOff, lflen, ltag, lastStart, -1, lname));
+
+    // الأقمار
+    final sats = <CdxSat>[];
+    final satEnd = satsN * satSz;
+    if (satEnd > pay.length) return CdxOpen(null, 'جدول الأقمار أطول من البيانات.');
+    for (var i = 0; i < satsN; i++) {
+      final o = i * satSz + 1;
+      var j = o;
+      while (j < i * satSz + satSz && pay[j] != 0) {
+        j++;
+      }
+      sats.add(CdxSat(i, cdxDecode(pay.sublist(o, j), 0)));
+    }
+
+    // الترددات
+    final tps = <CdxTp>[];
+    var pos = satEnd;
+    final tpEnd = marks[0];
+    var guard = 0;
+    while (pos + 12 <= tpEnd && guard < 200000) {
+      guard++;
+      if (pay[pos] == 0xaa && pay[pos + 1] == 0xaa) {
+        tps.add(CdxTp(tps.length, u16(pay, pos + 4), u16(pay, pos + 6), u16(pay, pos + 10) >> 4, u16(pay, pos + 2)));
+        pos += 12;
+      } else {
+        final f = _fieldAt(pay, pos, tpEnd, needTail: false);
+        if (f == null) break;
+        pos += f[2];
+      }
+    }
+
+    return CdxOpen(
+      CdxFile._(b, pay, ver, satsN, tpsN, tvN, radN, satSz, adj, chans, tps, sats, true),
+      null,
+    );
+  }
+}
+
+class CdxDraft {
+  Uint8List payload;
+  final Uint8List container;
+  final CdxFile base;
+  final String fileName;
+  final List<String> log = <String>[];
+
+  static const int _maxHist = 8;
+  final List<Uint8List> _hist = <Uint8List>[];
+  final List<List<String>> _hlog = <List<String>>[];
+  int _hi = 0;
+
+  CdxDraft(this.container, this.base, this.fileName) : payload = Uint8List.fromList(base.payload) {
+    _hist.add(payload);
+    _hlog.add(<String>[]);
+  }
+
+  bool get dirty => log.isNotEmpty;
+  bool get canUndo => _hi > 0;
+  bool get canRedo => _hi < _hist.length - 1;
+
+  bool undo() {
+    if (!canUndo) return false;
+    _hi--;
+    payload = _hist[_hi];
+    log
+      ..clear()
+      ..addAll(_hlog[_hi]);
+    return true;
+  }
+
+  bool redo() {
+    if (!canRedo) return false;
+    _hi++;
+    payload = _hist[_hi];
+    log
+      ..clear()
+      ..addAll(_hlog[_hi]);
+    return true;
+  }
+
+  void _commit(Uint8List next, String desc) {
+    final lg = List<String>.of(log)..add(desc);
+    _hist.length = _hi + 1;
+    _hlog.length = _hi + 1;
+    _hist.add(next);
+    _hlog.add(lg);
+    if (_hist.length > _maxHist) {
+      _hist.removeAt(0);
+      _hlog.removeAt(0);
+    }
+    _hi = _hist.length - 1;
+    payload = next;
+    log
+      ..clear()
+      ..addAll(lg);
+  }
+
+  int tagOf(int i) {
+    final c = base.chans[i];
+    final t = payload[c.fieldOff];
+    return (t >= 1 && t <= 15) ? t : 0;
+  }
+
+  /// أقصى طول آمن لاسم القناة دي. بنقف عند حد الحقل، ولو البايت اللي بعد
+  /// الحقل صفر (يعني حد الحقل نفسه مش مؤكد) بنقف عند آخر حرف من الاسم الحالي.
+  int capOf(int i) {
+    final c = base.chans[i];
+    final tag = tagOf(i);
+    final t0 = c.fieldOff + (tag == 0 ? 0 : 1);
+    final end = c.fieldOff + c.fieldLen;
+    final after = end;
+    if (after >= payload.length || payload[after] != 0) return end - t0;
+    var j = t0;
+    while (j < end && payload[j] != 0) {
+      j++;
+    }
+    return j - t0;
+  }
+
+  String nameOf(int i) {
+    final c = base.chans[i];
+    final tag = tagOf(i);
+    var j = c.fieldOff + (tag == 0 ? 0 : 1);
+    final end = c.fieldOff + c.fieldLen;
+    while (j < end && payload[j] != 0) {
+      j++;
+    }
+    return cdxDecode(payload.sublist(c.fieldOff + (tag == 0 ? 0 : 1), j), tag);
+  }
+
+  /// بيرتب الاسم الجديد: ترميز الحقل زي ما هو، وبعده ترميز عربي (0x06).
+  /// بيرجع (علامة الترميز، البايتات) أو null لو مش فاضي في الحقل.
+  (int, List<int>)? _plan(CdxChan c, int curTag, String clean) {
+    var tag = curTag;
+    var bytes = cdxEncode(clean, tag);
+    final cap = c.fieldLen - (tag == 0 ? 0 : 1);
+    var fits = bytes != null && bytes.length <= cap;
+    if (!fits) {
+      final alt = cdxEncode(clean, 6);
+      if (alt != null && alt.length + 1 <= c.fieldLen) {
+        tag = 6;
+        bytes = alt;
+        fits = true;
+      }
+    }
+    if (!fits || bytes == null) return null;
+    return (tag, bytes);
+  }
+
+  void _write(Uint8List next, CdxChan c, int tag, List<int> bytes, bool pad) {
+    next.setRange(c.fieldOff, c.fieldOff + c.fieldLen, List<int>.filled(c.fieldLen, 0));
+    final t0 = c.fieldOff + (tag == 0 ? 0 : 1);
+    if (tag != 0) next[c.fieldOff] = tag;
+    next.setRange(t0, t0 + bytes.length, bytes);
+    if (pad && tag == 6) {
+      for (var j = t0 + bytes.length; j < c.fieldOff + c.fieldLen; j++) {
+        next[j] = kCdxTatweel;
+      }
+      // التطويل لازم يفضل مقروء بنفس حدود الحقل. لو الحدود اتلغبطت بنرجع أصفار.
+      final lim = c.recEnd > 0 ? c.recEnd - 4 : next.length;
+      final chk = CdxFile._fieldAt(next, c.fieldOff, lim, needTail: c.recEnd > 0);
+      if (chk == null || chk[2] != c.fieldLen) {
+        for (var j = t0 + bytes.length; j < c.fieldOff + c.fieldLen; j++) {
+          next[j] = 0;
+        }
+      }
+    }
+  }
+
+  /// غيّر اسم قناة. بيرجع رسالة الخطأ، أو null لو نجح.
+  String? rename(int i, String name, {bool pad = false}) {
+    if (i < 0 || i >= base.chans.length) return 'قناة مش موجودة.';
+    final c = base.chans[i];
+    final clean = name.trim();
+    final old = nameOf(i);
+    if (clean.isEmpty) return 'الاسم فاضي.';
+    if (clean == old) return 'الاسم زي ما هو، مفيش تغيير.';
+    final pl = _plan(c, tagOf(i), clean);
+    if (pl == null) return 'الاسم أطول من المساحة المتاحة في الملف ده (${capOf(i)} بايت).';
+    final next = Uint8List.fromList(payload);
+    _write(next, c, pl.$1, pl.$2, pad);
+    _commit(next, 'اسم قناة: «$old» ← «$clean»');
+    return null;
+  }
+
+  /// أسماء مجموعة قنوات في خطوة واحدة. بيرجع عدد اللي اتغير.
+  int renameMany(List<int> idxs, String Function(int i, String old) nameFor, {bool pad = false}) {
+    if (idxs.isEmpty) return 0;
+    final next = Uint8List.fromList(payload);
+    var changed = 0, skipped = 0;
+    for (final i in idxs) {
+      if (i < 0 || i >= base.chans.length) continue;
+      final old = nameOf(i);
+      final clean = nameFor(i, old).trim();
+      if (clean.isEmpty || clean == old) continue;
+      final pl = _plan(base.chans[i], tagOf(i), clean);
+      if (pl == null) {
+        skipped++;
+        continue;
+      }
+      _write(next, base.chans[i], pl.$1, pl.$2, pad);
+      changed++;
+    }
+    if (changed == 0) return 0;
+    _commit(next, 'أسماء $changed قناة اتغيرت${skipped > 0 ? ' · $skipped مش فاضيين' : ''}');
+    return changed;
+  }
+
+  /// يبني الملف الجديد. لو مفيش تعديل بيرجّع الأصل بايت ببايت.
+  Uint8List build() {
+    if (!dirty) return Uint8List.fromList(container);
+    final comp = Uint8List.fromList(dio.ZLibEncoder(level: 9).convert(payload));
+    final out = Uint8List(64 + comp.length);
+    out.setRange(0, 64, container);
+    final adj = base.sizeAdj;
+    final size = payload.length + adj;
+    out[28] = size & 0xFF;
+    out[29] = (size >> 8) & 0xFF;
+    out[30] = (size >> 16) & 0xFF;
+    out[31] = (size >> 24) & 0xFF;
+    final cs = comp.length;
+    out[56] = cs & 0xFF;
+    out[57] = (cs >> 8) & 0xFF;
+    out[58] = (cs >> 16) & 0xFF;
+    out[59] = (cs >> 24) & 0xFF;
+    out.setRange(64, 64 + comp.length, comp);
+    return out;
+  }
+}
+
 class BinLayout {
   final int satSz, tpSz, rec, radRec, pre;
   const BinLayout(this.satSz, this.tpSz, this.rec, this.radRec, this.pre);
@@ -5843,9 +6319,59 @@ class BinDraft {
   final String fileName;
   final List<String> log = <String>[];
 
-  BinDraft(this.buf, this.fileName);
+  // تاريخ التعديلات: كل خطوة بتحتفظ بالبايتات اللي بعدها. التراجع بيرجّع
+  // النسخة اللي قبلها بالظبط، والإعادة بترجّع اللي بعدها.
+  static const int _maxHist = 8;
+  final List<Uint8List> _hist = <Uint8List>[];
+  final List<List<String>> _hlog = <List<String>>[];
+  int _hi = 0;
+
+  BinDraft(this.buf, this.fileName) {
+    _hist.add(buf);
+    _hlog.add(<String>[]);
+  }
 
   BinFile get view => BinFile.open(buf).file!;
+
+  bool get canUndo => _hi > 0;
+  bool get canRedo => _hi < _hist.length - 1;
+
+  bool undo() {
+    if (!canUndo) return false;
+    _hi--;
+    buf = _hist[_hi];
+    log
+      ..clear()
+      ..addAll(_hlog[_hi]);
+    return true;
+  }
+
+  bool redo() {
+    if (!canRedo) return false;
+    _hi++;
+    buf = _hist[_hi];
+    log
+      ..clear()
+      ..addAll(_hlog[_hi]);
+    return true;
+  }
+
+  void _commit(Uint8List result, String desc) {
+    final lg = List<String>.of(log)..add(desc);
+    _hist.length = _hi + 1;
+    _hlog.length = _hi + 1;
+    _hist.add(result);
+    _hlog.add(lg);
+    if (_hist.length > _maxHist) {
+      _hist.removeAt(0);
+      _hlog.removeAt(0);
+    }
+    _hi = _hist.length - 1;
+    buf = result;
+    log
+      ..clear()
+      ..addAll(lg);
+  }
 
   bool _apply(String desc, void Function(Uint8List next, BinFile v) mut) {
     final v = BinFile.open(buf).file;
@@ -5861,12 +6387,24 @@ class BinDraft {
     }
     final check = BinFile.open(result);
     if (check.file == null) return false;
-    buf = result;
-    log.add(desc);
+    _commit(result, desc);
     return true;
   }
 
-  bool renameChannel(int i, String name, {bool radio = false}) {
+  /// بيملا آخر حقل الاسم بتطويل (0xE0) — نفس اللي المحرر المرجعي بيعمله
+  /// عشان الاسم العربي يطلع بعرض الحقل كله على الريسيفر.
+  static Uint8List _padTatweel(Uint8List enc) {
+    var last = enc.length - 1;
+    while (last >= 0 && enc[last] == 0) {
+      last--;
+    }
+    for (var i = last + 1; i < enc.length; i++) {
+      enc[i] = 0xE0;
+    }
+    return enc;
+  }
+
+  bool renameChannel(int i, String name, {bool radio = false, bool pad = false}) {
     final old = view.chName(i, radio: radio);
     final clean = name.trim();
     if (clean.isEmpty || clean == old) return false;
@@ -5874,10 +6412,36 @@ class BinDraft {
       'اسم قناة: «$old» ← «$clean»',
       (next, v) {
         final o = v.chRec(i, radio: radio) + 2;
-        final enc = encodeBinName(clean, 42);
+        var enc = encodeBinName(clean, 42);
+        if (pad && enc.isNotEmpty && enc[0] == 2) enc = _padTatweel(enc);
         next.setRange(o, o + 42, enc);
       },
     );
+  }
+
+  /// أسماء مجموعة قنوات في خطوة واحدة: دخول واحد في التراجع، وسطر واحد في السجل.
+  int renameMany(List<int> idxs, String Function(int i, String old) nameFor, {bool radio = false, bool pad = false}) {
+    if (idxs.isEmpty) return 0;
+    final olds = [for (final i in idxs) view.chName(i, radio: radio)];
+    final news = [for (var k = 0; k < idxs.length; k++) nameFor(idxs[k], olds[k]).trim()];
+    var changed = 0;
+    for (var k = 0; k < idxs.length; k++) {
+      if (news[k].isNotEmpty && news[k] != olds[k]) changed++;
+    }
+    if (changed == 0) return 0;
+    final ok = _apply(
+      'أسماء $changed قناة اتغيرت (منها «${olds.firstWhere((o) => o.isNotEmpty, orElse: () => '')}»)',
+      (next, v) {
+        for (var k = 0; k < idxs.length; k++) {
+          if (news[k].isEmpty || news[k] == olds[k]) continue;
+          final o = v.chRec(idxs[k], radio: radio) + 2;
+          var enc = encodeBinName(news[k], 42);
+          if (pad && enc.isNotEmpty && enc[0] == 2) enc = _padTatweel(enc);
+          next.setRange(o, o + 42, enc);
+        }
+      },
+    );
+    return ok ? changed : 0;
   }
 
   bool setTpFreq(int i, int freq) {
@@ -5962,6 +6526,80 @@ class BinDraft {
     );
   }
 
+  /// مفضلة/إلغاء مفضلة لمجموعة قنوات في خطوة واحدة (دخول واحد في التراجع).
+  int setFavMany(List<int> idxs, bool fav, {bool radio = false}) {
+    final n = view.chCount(radio: radio);
+    var changed = 0;
+    for (final i in idxs) {
+      if (i < 0 || i >= n) continue;
+      if ((view.chFav(i, radio: radio) != 0) != fav) changed++;
+    }
+    if (changed == 0) return 0;
+    final ok = _apply(
+      '${fav ? 'قفل' : 'فك قفل'} $changed قناة',
+      (next, v) {
+        for (final i in idxs) {
+          if (i < 0 || i >= n) continue;
+          if ((v.chFav(i, radio: radio) != 0) == fav) continue;
+          next[v.chRec(i, radio: radio) + 52] = fav ? 1 : 0;
+        }
+      },
+    );
+    return ok ? changed : 0;
+  }
+
+  /// مسح مجموعة قنوات في خطوة واحدة. بيرجع عدد اللي اتمسح.
+  int deleteMany(List<int> idxs, {bool radio = false}) {
+    final n = view.chCount(radio: radio);
+    final set = idxs.where((i) => i >= 0 && i < n).toSet().toList()..sort();
+    if (set.isEmpty) return 0;
+    final rec = radio ? view.lay.radRec : view.lay.rec;
+    final ok = _apply(
+      'مسح ${set.length} قناة',
+      (next, v) {
+        var out = next;
+        for (final i in set.reversed) {
+          final o = v.chRec(i, radio: radio);
+          final b = Uint8List(out.length - rec);
+          b.setRange(0, o, out);
+          b.setRange(o, b.length, out.sublist(o + rec));
+          out = b;
+        }
+        final cnt = n - set.length;
+        final co = radio ? 16 : 12;
+        out[co] = cnt & 0xFF;
+        out[co + 1] = (cnt >> 8) & 0xFF;
+        out[co + 2] = (cnt >> 16) & 0xFF;
+        out[co + 3] = (cnt >> 24) & 0xFF;
+        throw _Replace(out);
+      },
+    );
+    return ok ? set.length : 0;
+  }
+
+  /// نقل قناة لمكان رقم في نفس الجدول (الباقي بيتزحزح).
+  bool moveTo(int from, int to, {bool radio = false}) {
+    final n = view.chCount(radio: radio);
+    if (from < 0 || from >= n) return false;
+    final t = to < 0 ? 0 : (to > n - 1 ? n - 1 : to);
+    if (t == from) return false;
+    final name = view.chName(from, radio: radio);
+    return _apply(
+      'نقل «$name» من ${from + 1} لـ ${t + 1}',
+      (next, v) {
+        final rec = radio ? v.lay.radRec : v.lay.rec;
+        final recs = <Uint8List>[
+          for (var i = 0; i < n; i++) Uint8List.fromList(next.sublist(v.chRec(i, radio: radio), v.chRec(i, radio: radio) + rec)),
+        ];
+        final moved = recs.removeAt(from);
+        recs.insert(t, moved);
+        for (var i = 0; i < n; i++) {
+          next.setRange(v.chRec(i, radio: radio), v.chRec(i, radio: radio) + rec, recs[i]);
+        }
+      },
+    );
+  }
+
   Uint8List save() => Uint8List.fromList(buf);
 }
 
@@ -5999,7 +6637,9 @@ final Map<int, int> _iso6Rev = {
 String _latin1(List<int> bytes) => String.fromCharCodes(bytes);
 
 /// فك اسم من حقل ثابت: أول بايت ممكن يكون علامة الترميز (2 = عربي).
-String decodeBinName(List<int> field) {
+String decodeBinName(List<int> field) => stripTatweel(_decodeBinNameRaw(field));
+
+String _decodeBinNameRaw(List<int> field) {
   var end = field.indexOf(0);
   if (end < 0) end = field.length;
   if (end == 0) return '';
@@ -6077,11 +6717,14 @@ class _EditorPageState extends State<EditorPage> {
   }
 
   BinDraft? _d;
+  CdxDraft? _cdx;
   String _err = '';
   String _fam = '';
   String _srcName = '';
   int _tab = 0;
   bool _busy = false;
+  bool _selMode = false;
+  final Set<int> _sel = <int>{};
 
   // ---------- فتح الملفات ----------
   Future<void> _openBytes(String name, Uint8List bytes) async {
@@ -6097,13 +6740,29 @@ class _EditorPageState extends State<EditorPage> {
       ));
       return;
     }
+    // ملف GX CDX: بيتفك ويتعرض في نفس المحرر، بتعديل الاسم بس.
+    final cx = CdxFile.open(bytes);
+    if (cx.file != null) {
+      setState(() {
+        _cdx = CdxDraft(bytes, cx.file!, name);
+        _d = null;
+        _srcName = name;
+        _err = '';
+        _fam = '';
+        _tab = 0;
+      });
+      return;
+    }
     final r = BinFile.open(bytes);
     if (!r.ok) {
       setState(() {
+        _cdx = null;
         _d = null;
         _srcName = name;
         _fam = r.family;
-        _err = r.error ?? '';
+        _err = (bytes.length >= 4 && bytes[0] == 0x43 && bytes[1] == 0x44 && bytes[2] == 0x58 && bytes[3] == 0x00)
+            ? (cx.error ?? '')
+            : (r.error ?? '');
       });
       return;
     }
@@ -6402,27 +7061,42 @@ class _EditorPageState extends State<EditorPage> {
 
   Future<void> _rename(BinChannel ch) async {
     final d = _d!;
-    final ctl = TextEditingController(text: ch.name);
+    final ctl = TextEditingController(text: ch.name.replaceAll(RegExp(r'\u0640+$'), ''));
+    var pad = false;
     final name = await showDialog<String>(
       context: context,
-      builder: (c) => AlertDialog(
-        backgroundColor: kSurface,
-        title: const Text('اسم القناة', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
-        content: TextField(
-          controller: ctl,
-          autofocus: true,
-          maxLength: 21,
-          decoration: const InputDecoration(counterText: '21 حرف على الأكثر'),
-          style: const TextStyle(fontSize: 14),
+      builder: (c) => StatefulBuilder(
+        builder: (c, setD) => AlertDialog(
+          backgroundColor: kSurface,
+          title: const Text('اسم القناة', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(
+                controller: ctl,
+                autofocus: true,
+                maxLength: 21,
+                decoration: const InputDecoration(counterText: '21 حرف على الأكثر'),
+                style: const TextStyle(fontSize: 14),
+              ),
+              Row(
+                children: [
+                  Checkbox(value: pad, onChanged: (v) => setD(() => pad = v ?? false)),
+                  const Expanded(child: Text('املأ الاسم بتطويل', style: TextStyle(fontSize: 12))),
+                ],
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(c).pop(), child: const Text('إلغاء')),
+            FilledButton(onPressed: () => Navigator.of(c).pop(ctl.text), child: const Text('تم')),
+          ],
         ),
-        actions: [
-          TextButton(onPressed: () => Navigator.of(c).pop(), child: const Text('إلغاء')),
-          FilledButton(onPressed: () => Navigator.of(c).pop(ctl.text), child: const Text('تم')),
-        ],
       ),
     );
     if (name == null) return;
-    if (d.renameChannel(ch.index, name, radio: ch.radio)) {
+    if (d.renameChannel(ch.index, name, radio: ch.radio, pad: pad)) {
       setState(() {});
       snack(context, 'الاسم اتغير في المسودة. لسه محتاج تحفظ.');
     } else {
@@ -6515,6 +7189,8 @@ class _EditorPageState extends State<EditorPage> {
   // ---------- البناء ----------
   @override
   Widget build(BuildContext context) {
+    final cd = _cdx;
+    if (cd != null) return _cdxView(cd);
     final d = _d;
     if (d == null) return _start();
     final v = d.view;
@@ -6531,17 +7207,18 @@ class _EditorPageState extends State<EditorPage> {
                 scrollDirection: Axis.horizontal,
                 child: Row(
                   children: [
-                    Pill('تلفزيون ${v.tvN}', on: _tab == 0, onTap: () => setState(() => _tab = 0)),
+                    Pill('تلفزيون ${v.tvN}', on: _tab == 0, onTap: () => _goTab(0)),
                     const SizedBox(width: 6),
-                    Pill('راديو ${v.radN}', on: _tab == 1, onTap: () => setState(() => _tab = 1)),
+                    Pill('راديو ${v.radN}', on: _tab == 1, onTap: () => _goTab(1)),
                     const SizedBox(width: 6),
-                    Pill('ترددات ${v.tps}', on: _tab == 2, onTap: () => setState(() => _tab = 2)),
+                    Pill('ترددات ${v.tps}', on: _tab == 2, onTap: () => _goTab(2)),
                     const SizedBox(width: 6),
-                    Pill('أقمار ${v.satN}', on: _tab == 3, onTap: () => setState(() => _tab = 3)),
+                    Pill('أقمار ${v.satN}', on: _tab == 3, onTap: () => _goTab(3)),
                   ],
                 ),
               ),
               const SizedBox(height: 8),
+              if (_selMode && (_tab == 0 || _tab == 1)) _selBar(),
               if (_tab == 0 || _tab == 1) ...[
                 if (chans.isEmpty)
                   const EmptyCard(icon: Icons.tv_off_rounded, title: 'مفيش قنوات هنا', body: 'المنطقة دي فاضية في الملف.')
@@ -6628,11 +7305,725 @@ class _EditorPageState extends State<EditorPage> {
         ),
       );
 
+  // ---------- تحديد متعدد + تغيير أسماء مجموعة ----------
+  void _goTab(int t) {
+    setState(() {
+      _tab = t;
+      _sel.clear();
+      _selMode = false;
+    });
+  }
+
+  void _toggleSel(int i) {
+    setState(() {
+      if (!_sel.remove(i)) _sel.add(i);
+    });
+  }
+
+  void _enterSel(int i) {
+    setState(() {
+      _selMode = true;
+      _sel.add(i);
+    });
+  }
+
+  void _clearSel() {
+    setState(() {
+      _sel.clear();
+      _selMode = false;
+    });
+  }
+
+  void _selAll() {
+    setState(() {
+      final cd = _cdx;
+      if (cd != null) {
+        for (final c in (_tab == 1 ? cd.base.radio : cd.base.tv)) {
+          _sel.add(c.index);
+        }
+      } else {
+        final v = _d?.view;
+        if (v != null) {
+          final n = _tab == 1 ? v.radN : v.tvN;
+          for (var i = 0; i < n; i++) {
+            _sel.add(i);
+          }
+        }
+      }
+    });
+  }
+
+  Widget _selBar() {
+    final n = _sel.length;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Card2(
+        pad: const EdgeInsets.fromLTRB(10, 6, 10, 8),
+        color: kGold.withValues(alpha: 0.10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.checklist_rounded, size: 16, color: kGold),
+                const SizedBox(width: 6),
+                Expanded(child: Text('$n قناة محددة', style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: Colors.white))),
+                TextButton(onPressed: _selAll, child: const Text('الكل', style: TextStyle(fontSize: 11))),
+                IconButton(
+                  onPressed: _clearSel,
+                  icon: const Icon(Icons.close_rounded, size: 18),
+                  tooltip: 'إلغاء التحديد',
+                  visualDensity: VisualDensity.compact,
+                ),
+              ],
+            ),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: n == 0 ? null : _bulkRenameDlg,
+                icon: const Icon(Icons.drive_file_rename_outline_rounded, size: 16),
+                label: const Text('غيّر أسماء المحدد', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+              ),
+            ),
+            if (_cdx == null) ...[
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: n == 0 ? null : () => _bulkFav(true),
+                      icon: const Icon(Icons.star_rounded, size: 15),
+                      label: const Text('مفضلة', style: TextStyle(fontSize: 11)),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: n == 0 ? null : () => _bulkFav(false),
+                      icon: const Icon(Icons.star_border_rounded, size: 15),
+                      label: const Text('شيل المفضلة', style: TextStyle(fontSize: 11)),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: n == 0 ? null : _bulkDelete,
+                      icon: const Icon(Icons.delete_outline_rounded, size: 15),
+                      label: const Text('احذف المحدد', style: TextStyle(fontSize: 11)),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: n == 0 ? null : _bulkMoveTo,
+                      icon: const Icon(Icons.swap_vert_rounded, size: 15),
+                      label: const Text('انقل لمكان', style: TextStyle(fontSize: 11)),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _bulkRenameDlg() async {
+    final n = _sel.length;
+    if (n == 0) return;
+    final ctl = TextEditingController();
+    var numbered = true;
+    var pad = false;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => StatefulBuilder(
+        builder: (c, setD) => AlertDialog(
+          backgroundColor: kSurface,
+          title: Text(n == 1 ? 'اسم القناة المحددة' : 'اسم $n قناة', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(
+                controller: ctl,
+                autofocus: true,
+                decoration: const InputDecoration(hintText: 'الاسم'),
+                style: const TextStyle(fontSize: 14),
+              ),
+              Row(
+                children: [
+                  Checkbox(value: numbered, onChanged: (v) => setD(() => numbered = v ?? true)),
+                  const Expanded(child: Text('زوّد رقم لكل قناة', style: TextStyle(fontSize: 12))),
+                ],
+              ),
+              Row(
+                children: [
+                  Checkbox(value: pad, onChanged: (v) => setD(() => pad = v ?? false)),
+                  const Expanded(child: Text('املأ الاسم بتطويل (للعربي)', style: TextStyle(fontSize: 12))),
+                ],
+              ),
+              const Text('التغيير في المسودة بس — لسه محتاج تحفظ نسخة.', style: TextStyle(fontSize: 10, color: kMuted)),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(c).pop(false), child: const Text('إلغاء')),
+            FilledButton(onPressed: () => Navigator.of(c).pop(true), child: const Text('تم')),
+          ],
+        ),
+      ),
+    );
+    if (ok != true) return;
+    final base = ctl.text.trim();
+    if (base.isEmpty) {
+      snack(context, 'اكتب الاسم الأول.');
+      return;
+    }
+    var k = 0;
+    String nextName(int i, String old) => numbered ? '$base ${++k}' : base;
+    var done = 0;
+    if (_cdx != null) {
+      done = _cdx!.renameMany(_sel.toList(), nextName, pad: pad);
+    } else if (_d != null) {
+      done = _d!.renameMany(_sel.toList(), nextName, radio: _tab == 1, pad: pad);
+    }
+    if (done > 0) {
+      setState(() {});
+      snack(context, 'اتغيّر اسم $done قناة في المسودة. لسه محتاج تحفظ.');
+    } else {
+      snack(context, 'مفيش اسم اتغير (فاضي، زي ما هو، أو مفيش مكان في الملف).');
+    }
+  }
+
+  void _bulkFav(bool fav) {
+    final d = _d;
+    if (d == null) return;
+    final done = d.setFavMany(_sel.toList(), fav, radio: _tab == 1);
+    if (done > 0) {
+      setState(() {});
+      snack(context, '${fav ? 'اتقفلت' : 'اتفكت'} $done قناة في المسودة. لسه محتاج تحفظ.');
+    } else {
+      snack(context, 'مفيش قناة اتغيرت.');
+    }
+  }
+
+  Future<void> _bulkDelete() async {
+    final d = _d;
+    if (d == null) return;
+    final idxs = _sel.toList()..sort();
+    final names = [for (final i in idxs.take(5)) d.view.chName(i, radio: _tab == 1)];
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        backgroundColor: kSurface,
+        title: Text('مسح ${idxs.length} قناة؟', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (final nm in names)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 2),
+                child: Text('• ${nm.isEmpty ? '(من غير اسم)' : nm}', style: const TextStyle(fontSize: 12)),
+              ),
+            if (idxs.length > names.length)
+              Text('و${idxs.length - names.length} غيرهم', style: const TextStyle(fontSize: 11, color: kMuted)),
+            const SizedBox(height: 8),
+            const Text('الحذف في المسودة بس — لسه محتاج تحفظ نسخة.', style: TextStyle(fontSize: 10, color: kMuted)),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(c).pop(false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.of(c).pop(true), child: const Text('احذف')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final done = d.deleteMany(idxs, radio: _tab == 1);
+    if (done > 0) {
+      _clearSel();
+      setState(() {});
+      snack(context, 'اتمسحت $done قناة من المسودة. لسه محتاج تحفظ.');
+    } else {
+      snack(context, 'مفيش قناة اتمسحت.');
+    }
+  }
+
+  Future<void> _bulkMoveTo() async {
+    final d = _d;
+    if (d == null) return;
+    if (_sel.length != 1) {
+      snack(context, 'النقل بيشتغل على قناة واحدة. حدد قناة واحدة بس.');
+      return;
+    }
+    final i = _sel.first;
+    final n = d.view.chCount(radio: _tab == 1);
+    final ctl = TextEditingController(text: '${i + 1}');
+    final v = await showDialog<int>(
+      context: context,
+      builder: (c) => AlertDialog(
+        backgroundColor: kSurface,
+        title: Text('نقل «${d.view.chName(i, radio: _tab == 1)}»', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: ctl,
+              autofocus: true,
+              keyboardType: TextInputType.number,
+              decoration: InputDecoration(hintText: 'رقم المكان من 1 لـ $n'),
+              style: const TextStyle(fontSize: 14),
+            ),
+            const SizedBox(height: 6),
+            const Text('الباقي بيتزحزح. التغيير في المسودة بس.', style: TextStyle(fontSize: 10, color: kMuted)),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(c).pop(), child: const Text('إلغاء')),
+          FilledButton(
+            onPressed: () => Navigator.of(c).pop(int.tryParse(ctl.text.trim())),
+            child: const Text('انقل'),
+          ),
+        ],
+      ),
+    );
+    if (v == null) return;
+    if (v < 1 || v > n) {
+      snack(context, 'الرقم لازم يكون من 1 لـ $n.');
+      return;
+    }
+    if (d.moveTo(i, v - 1, radio: _tab == 1)) {
+      _clearSel();
+      setState(() {});
+      snack(context, 'اتنقلت القناة للمكان $v في المسودة. لسه محتاج تحفظ.');
+    } else {
+      snack(context, 'هي في المكان ده أصلاً.');
+    }
+  }
+
+  // ---------- GX CDX (GXDatabase) ----------
+  Widget _cdxView(CdxDraft d) {
+    final f = d.base;
+    final chans = _tab == 1 ? f.radio : f.tv;
+    return Column(
+      children: [
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(14, 2, 14, 8),
+            children: [
+              _cdxSummary(d),
+              const SizedBox(height: 8),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    Pill('تلفزيون ${f.tvN}', on: _tab == 0, onTap: () => _goTab(0)),
+                    const SizedBox(width: 6),
+                    Pill('راديو ${f.radN}', on: _tab == 1, onTap: () => _goTab(1)),
+                    const SizedBox(width: 6),
+                    Pill('ترددات ${f.tps.length}', on: _tab == 2, onTap: () => _goTab(2)),
+                    const SizedBox(width: 6),
+                    Pill('أقمار ${f.sats.length}', on: _tab == 3, onTap: () => _goTab(3)),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+              if (_selMode && (_tab == 0 || _tab == 1)) _selBar(),
+              if (_tab == 0 || _tab == 1) ...[
+                if (chans.isEmpty)
+                  const EmptyCard(icon: Icons.tv_off_rounded, title: 'مفيش قنوات هنا', body: 'المنطقة دي فاضية في الملف.')
+                else
+                  for (var k = 0; k < chans.length; k++) _cdxChanRow(d, chans[k], k),
+              ] else if (_tab == 2) ...[
+                for (final tp in f.tps) _cdxTpRow(f, tp),
+              ] else ...[
+                for (final s in f.sats) _cdxSatRow(s),
+              ],
+            ],
+          ),
+        ),
+        _cdxSaveBar(d),
+      ],
+    );
+  }
+
+  Widget _cdxSummary(CdxDraft d) {
+    final f = d.base;
+    return Card2(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: kGold.withValues(alpha: 0.13),
+                  borderRadius: BorderRadius.circular(11),
+                  border: Border.all(color: kGold.withValues(alpha: 0.28)),
+                ),
+                child: Icon(Icons.memory_rounded, size: 17, color: kGold),
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(_srcName, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: Colors.white)),
+                    Text('${f.ver} · ${sizeAr(d.container.length)}', style: const TextStyle(fontSize: 9.5, color: kMuted)),
+                  ],
+                ),
+              ),
+              const Pill('GX CDX', on: true),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              _stat('قنوات', '${f.tvN}'),
+              _stat('راديو', '${f.radN}'),
+              _stat('ترددات', '${f.tps.length}'),
+              _stat('أقمار', '${f.sats.length}'),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              const Icon(Icons.shield_outlined, size: 12, color: kOk),
+              const SizedBox(width: 5),
+              Expanded(
+                child: Text(
+                  'الأصل «$_srcName» ما بيتغيرش · الحفظ بيطلع نسخة جديدة',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 9.5, color: kMuted),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 5),
+          const Text(
+            'في ملفات GX بيتعدل الاسم بس. الترتيب والقفل والإخفاء مش متاحين للصيغة دي.',
+            style: TextStyle(fontSize: 9.5, color: kMuted, height: 1.4),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _cdxChanRow(CdxDraft d, CdxChan ch, int pos) {
+    final nm = d.nameOf(ch.index);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Card2(
+        onTap: () => _selMode ? _toggleSel(ch.index) : _cdxChanSheet(d, ch),
+        onLongPress: () => _enterSel(ch.index),
+        color: _sel.contains(ch.index) ? kGold.withValues(alpha: 0.16) : null,
+        pad: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        child: Row(
+          children: [
+            SizedBox(width: 26, child: Text('${pos + 1}', style: const TextStyle(fontSize: 10, color: kMuted))),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(nm.isEmpty ? '(من غير اسم)' : nm, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: Colors.white)),
+                  Text('مساحة الاسم ${d.capOf(ch.index)} بايت', style: const TextStyle(fontSize: 9.5, color: kMuted)),
+                ],
+              ),
+            ),
+            if (_sel.contains(ch.index))
+              Padding(padding: const EdgeInsets.only(left: 4), child: Icon(Icons.check_circle_rounded, size: 15, color: kGold)),
+            const Icon(Icons.chevron_left_rounded, size: 17, color: kMuted),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _cdxTpRow(CdxFile f, CdxTp tp) {
+    final sat = tp.satIdx < f.sats.length ? f.sats[tp.satIdx].name : 'قمر ${tp.satIdx}';
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Card2(
+        pad: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        child: Row(
+          children: [
+            SizedBox(width: 26, child: Text('${tp.index + 1}', style: const TextStyle(fontSize: 10, color: kMuted))),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('${tp.freq} ميجا · ترميز ${tp.sym}', style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: Colors.white)),
+                  Text(sat, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 9.5, color: kMuted)),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _cdxSatRow(CdxSat s) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Card2(
+        pad: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+        child: Row(
+          children: [
+            SizedBox(width: 26, child: Text('${s.index + 1}', style: const TextStyle(fontSize: 10, color: kMuted))),
+            Expanded(child: Text(s.name.isEmpty ? '(من غير اسم)' : s.name, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: Colors.white))),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _cdxChanSheet(CdxDraft d, CdxChan ch) {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: kSurface,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
+      builder: (c) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Hdr('قناة ${ch.index + 1} · ${ch.radio ? 'راديو' : 'تلفزيون'}'),
+              const SizedBox(height: 6),
+              Card2(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(d.nameOf(ch.index).isEmpty ? '(من غير اسم)' : d.nameOf(ch.index), style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: Colors.white)),
+                    const SizedBox(height: 4),
+                    Text('مساحة الاسم في الملف ${d.capOf(ch.index)} بايت', style: const TextStyle(fontSize: 10.5, color: kMuted)),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+              _act(Icons.drive_file_rename_outline_rounded, 'غيّر الاسم', () {
+                Navigator.of(c).pop();
+                _cdxRename(ch);
+              }),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _cdxRename(CdxChan ch) async {
+    final d = _cdx!;
+    final ctl = TextEditingController(text: d.nameOf(ch.index).replaceAll(RegExp(r'\u0640+$'), ''));
+    final cap = d.capOf(ch.index);
+    var pad = false;
+    final name = await showDialog<String>(
+      context: context,
+      builder: (c) => StatefulBuilder(
+        builder: (c, setD) => AlertDialog(
+          backgroundColor: kSurface,
+          title: const Text('اسم القناة', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(
+                controller: ctl,
+                autofocus: true,
+                maxLength: cap,
+                decoration: InputDecoration(counterText: '$cap بايت على الأكثر في الملف ده'),
+                style: const TextStyle(fontSize: 14),
+              ),
+              Row(
+                children: [
+                  Checkbox(value: pad, onChanged: (v) => setD(() => pad = v ?? false)),
+                  const Expanded(child: Text('املأ الاسم بتطويل', style: TextStyle(fontSize: 12))),
+                ],
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(c).pop(), child: const Text('إلغاء')),
+            FilledButton(onPressed: () => Navigator.of(c).pop(ctl.text), child: const Text('تم')),
+          ],
+        ),
+      ),
+    );
+    if (name == null) return;
+    final err = d.rename(ch.index, name, pad: pad);
+    if (err == null) {
+      setState(() {});
+      snack(context, 'الاسم اتغير في المسودة. لسه محتاج تحفظ.');
+    } else {
+      snack(context, err);
+    }
+  }
+
+  Widget _cdxSaveBar(CdxDraft d) {
+    final n = d.log.length;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
+      decoration: const BoxDecoration(
+        color: Color(0xFF12151B),
+        border: Border(top: BorderSide(color: kLine)),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              n == 0 ? 'مفيش تعديلات لسه' : '$n تعديل في المسودة',
+              style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: Colors.white),
+            ),
+          ),
+          IconButton(
+            onPressed: d.canUndo
+                ? () => setState(() {
+                      d.undo();
+                      _sel.clear();
+                    })
+                : null,
+            icon: const Icon(Icons.undo_rounded, size: 18),
+            tooltip: 'تراجع',
+            visualDensity: VisualDensity.compact,
+          ),
+          IconButton(
+            onPressed: d.canRedo
+                ? () => setState(() {
+                      d.redo();
+                      _sel.clear();
+                    })
+                : null,
+            icon: const Icon(Icons.redo_rounded, size: 18),
+            tooltip: 'إعادة',
+            visualDensity: VisualDensity.compact,
+          ),
+          const SizedBox(width: 4),
+          FilledButton.icon(
+            onPressed: _cdxSave,
+            icon: const Icon(Icons.save_alt_rounded, size: 18),
+            label: const Text('حفظ نسخة', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _cdxSave() async {
+    final d = _cdx;
+    if (d == null) return;
+    if (!d.dirty) {
+      snack(context, 'مفيش تعديلات لسه. عدّل حاجة الأول.');
+      return;
+    }
+    final name = _newName();
+    final go = await showModalBottomSheet<bool>(
+      context: context,
+      backgroundColor: kSurface,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
+      builder: (c) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Hdr('اللي هيتحفظ'),
+              const SizedBox(height: 8),
+              Card2(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    for (final l in d.log.take(8))
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 5),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Icon(Icons.edit_rounded, size: 13, color: kGold),
+                            const SizedBox(width: 6),
+                            Expanded(child: Text(l, style: const TextStyle(fontSize: 11, color: Colors.white, height: 1.4))),
+                          ],
+                        ),
+                      ),
+                    if (d.log.length > 8)
+                      Text('و${d.log.length - 8} تعديل كمان', style: const TextStyle(fontSize: 10, color: kMuted)),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+              Card2(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('الملف الجديد: $name', style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: Colors.white)),
+                    const SizedBox(height: 3),
+                    const Text('الأصلي ما بيتغيرش خالص. البيانات بتتفك وتترجع تتضغط من جديد، وأسماء القنوات بس هي اللي بتتغير.', style: TextStyle(fontSize: 10, color: kMuted, height: 1.4)),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: () => Navigator.of(c).pop(false),
+                      child: const Text('إلغاء'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: () => Navigator.of(c).pop(true),
+                      icon: const Icon(Icons.save_alt_rounded, size: 18),
+                      label: const Text('احفظ النسخة', style: TextStyle(fontWeight: FontWeight.w700)),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (go != true) return;
+    try {
+      final bytes = d.build();
+      await FilePicker.saveFile(
+        fileName: name,
+        bytes: bytes,
+        mimeType: 'application/octet-stream',
+        dialogTitle: 'حفظ $name',
+      );
+      if (!mounted) return;
+      final re = CdxFile.open(bytes);
+      setState(() {
+        if (re.file != null) _cdx = CdxDraft(bytes, re.file!, name);
+        _srcName = name;
+      });
+      snack(context, 'اتحفظت نسخة جديدة: $name');
+    } catch (e) {
+      if (mounted) snack(context, 'مش عارف أحفظ: $e');
+    }
+  }
+
   Widget _chanRow(BinFile v, BinChannel ch) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
       child: Card2(
-        onTap: () => _chanSheet(v, ch),
+        onTap: () => _selMode ? _toggleSel(ch.index) : _chanSheet(v, ch),
+        onLongPress: () => _enterSel(ch.index),
+        color: _sel.contains(ch.index) ? kGold.withValues(alpha: 0.16) : null,
         pad: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
         child: Row(
           children: [
@@ -6652,6 +8043,8 @@ class _EditorPageState extends State<EditorPage> {
             if (ch.hd) const Pill('HD', tint: kInfo),
             if (ch.scrambled) const Padding(padding: EdgeInsets.only(left: 4), child: Icon(Icons.lock_rounded, size: 13, color: kMuted)),
             if (ch.fav != 0) Padding(padding: EdgeInsets.only(left: 4), child: Icon(Icons.star_rounded, size: 14, color: kGold)),
+            if (_sel.contains(ch.index))
+              Padding(padding: const EdgeInsets.only(left: 4), child: Icon(Icons.check_circle_rounded, size: 15, color: kGold)),
             Icon(Icons.chevron_left_rounded, size: 17, color: kMuted),
           ],
         ),
@@ -6716,7 +8109,29 @@ class _EditorPageState extends State<EditorPage> {
               style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: Colors.white),
             ),
           ),
-          const SizedBox(width: 8),
+          IconButton(
+            onPressed: d.canUndo
+                ? () => setState(() {
+                      d.undo();
+                      _sel.clear();
+                    })
+                : null,
+            icon: const Icon(Icons.undo_rounded, size: 18),
+            tooltip: 'تراجع',
+            visualDensity: VisualDensity.compact,
+          ),
+          IconButton(
+            onPressed: d.canRedo
+                ? () => setState(() {
+                      d.redo();
+                      _sel.clear();
+                    })
+                : null,
+            icon: const Icon(Icons.redo_rounded, size: 18),
+            tooltip: 'إعادة',
+            visualDensity: VisualDensity.compact,
+          ),
+          const SizedBox(width: 4),
           FilledButton.icon(
             onPressed: _save,
             icon: const Icon(Icons.save_alt_rounded, size: 18),
