@@ -609,6 +609,22 @@ class Library extends ChangeNotifier {
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Store.init();
+  await AppLog.initPersist(); // زي A2R Home: السجل بيتحفظ في ملف — لو التطبيق قفل، المرة الجاية فيه اللي حصل قبلها
+  FlutterError.onError = (d) {
+    AppLog.add('ERR', '${d.exception}');
+    AppLog.flush(sync: true);
+  };
+  WidgetsBinding.instance.platformDispatcher.onError = (e, st) {
+    AppLog.add('ERR', 'خطأ مش متوقع: $e');
+    AppLog.flush(sync: true);
+    return true;
+  };
+  WidgetsBinding.instance.addTimingsCallback((ts) {
+    for (final t in ts) {
+      final ms = t.totalSpan.inMilliseconds;
+      if (ms >= 1000) AppLog.add('UI', 'الشاشة وقفت ${(ms / 1000).toStringAsFixed(1)} ثانية (بناء ${t.buildDuration.inMilliseconds}ms • رسم ${t.rasterDuration.inMilliseconds}ms)');
+    }
+  });
   await Settings.i.load();
   await Library.i.load();
   loadPal();
@@ -819,23 +835,223 @@ class Store {
   static set receiverIp(String v) => p.setString('receiver_ip', v);
 }
 
-class AppLog {
-  static const int max = 400;
-  static final List<String> lines = [];
+// [HOME-SHARED] AppLog/LogPage/shareLog — نفس كود A2R Home (أي تصليح هنا يتنقل للتاني)
+class LogLine {
+  final DateTime t;
+  final String tag;
+  final String msg;
+  LogLine(this.tag, this.msg) : t = DateTime.now();
+  @override
+  String toString() {
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${two(t.hour)}:${two(t.minute)}:${two(t.second)}.${t.millisecond.toString().padLeft(3, '0')} [$tag] $msg';
+  }
+}
 
-  static void add(String tag, String msg) {
-    final t = DateTime.now();
-    String two(int n) => n.toString().padLeft(2, '0');
-    lines.insert(0, '${two(t.hour)}:${two(t.minute)}:${two(t.second)} [$tag] $msg');
-    if (lines.length > max) lines.removeLast();
+class AppLog extends ChangeNotifier {
+  AppLog._();
+  static final AppLog I = AppLog._();
+  static const int maxLines = 3000;
+  final List<LogLine> lines = [];
+
+  /// أي كلمة سر أو باسورد بتتشال قبل ما تتكتب في السجل.
+  static String redact(String s) {
+    return s
+        // v16: توكنات الراوتر والكوكيز والأرقام التعريفية مبتتسجلش
+        .replaceAllMapped(RegExp(r'"(RD|LD|AD|stok|token|session\w*|cookie|authorization|imei|imsi|iccid|msisdn|wan_ipaddr|wan_ipv6addr\w*)"\s*:\s*"[^"]*"', caseSensitive: false), (m) => '"${m[1]}":"***"')
+        .replaceAllMapped(RegExp(r'(?<![A-Za-z0-9_])(RD|LD|stok|token|cookie|session\w*)=([^&\s;]*)', caseSensitive: false), (m) => '${m[1]}=***')
+        .replaceAllMapped(RegExp(r'(?<![A-Za-z0-9])([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){2}):[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}(?![0-9A-Za-z])'), (m) => '${m[1]}:**:**:**')
+        .replaceAllMapped(RegExp(r'(?<![A-Za-z0-9])[0-9a-fA-F]{32}(?![A-Za-z0-9])'), (m) => '<hex32>')
+        .replaceAllMapped(RegExp(r'\b(sn|S/N)[= ](\d{4,})\d{4}\b'), (m) => '${m[1]}=…${m[0]!.substring(m[0]!.length - 4)}')
+        .replaceAllMapped(
+            RegExp(r'(?<![A-Za-z0-9_])(password|passwd|WPAPSK1|AD)=([^&\s]*)',
+                caseSensitive: false),
+            (m) => '${m[1]}=***')
+        .replaceAllMapped(
+            RegExp(r'"(WPAPSK1|password|WPAPSK1_encode)"\s*:\s*"[^"]*"', caseSensitive: false),
+            (m) => '"${m[1]}":"***"')
+        // روابط يوتيوب: الهوست + itag بس (التوقيع ميتكتبش في السجل)
+        .replaceAllMapped(RegExp(r'https?://([A-Za-z0-9.\-]*googlevideo\.com)[^\s"<>&]*(?:&amp;[^\s"<>]*)*'), (m) {
+          final it = RegExp(r'itag[=/](\d+)').firstMatch(m[0]!)?.group(1);
+          return 'https://${m[1]}/…${it == null ? '' : 'itag=$it'}';
+        });
   }
 
-  /// بيكتب السجل على ملف في مجلد التطبيق (أفضل جهد، ومش بيوقف أي حاجة لو فشل)
-  static Future<void> flush({bool sync = false}) async {
+  static void add(String tag, String msg) {
+    final l = LogLine(tag, redact(msg));
+    I.lines.add(l);
+    if (I.lines.length > maxLines) I.lines.removeRange(0, I.lines.length - maxLines);
+    assert(() {
+      debugPrint(l.toString());
+      return true;
+    }());
+    I.notifyListeners();
+    if (_file != null) _flushT ??= Timer(const Duration(seconds: 2), () => flush());
+  }
+
+  // ---------- chsearch2: السجل بيتحفظ في ملف — لو التطبيق هنّج أو قفل، المرة الجاية «ابعت السجل» فيه اللي حصل قبل القفلة ----------
+  static File? _file;
+  static Timer? _flushT;
+  static String prevSession = '';
+  static const int _keep = 800;
+
+  static Future<void> initPersist() async {
     try {
-      final d = await getApplicationDocumentsDirectory();
-      await File('${d.path}/a2r-sat.log').writeAsString(lines.join('\n'));
+      final f = File('${(await getApplicationSupportDirectory()).path}/a2r_last_log.txt');
+      if (await f.exists()) {
+        final t = await f.readAsString();
+        final ls = t.split('\n');
+        prevSession = ls.length > _keep ? ls.sublist(ls.length - _keep).join('\n') : t;
+      }
+      _file = f;
+      flush(sync: true);
     } catch (_) {}
+  }
+
+  /// [sync] = قبل حاجة ممكن تهنّج (فتح القنوات/المشغّل) — بيتكتب فوراً
+  static void flush({bool sync = false}) {
+    _flushT?.cancel();
+    _flushT = null;
+    final f = _file;
+    if (f == null) return;
+    final ls = I.lines;
+    final from = ls.length > _keep ? ls.length - _keep : 0;
+    final b = StringBuffer();
+    for (var i = from; i < ls.length; i++) {
+      b.writeln(ls[i]);
+    }
+    try {
+      if (sync) {
+        f.writeAsStringSync(b.toString(), flush: true);
+      } else {
+        unawaited(f.writeAsString(b.toString()).then((_) {}, onError: (_) {}));
+      }
+    } catch (_) {}
+  }
+
+  String dump({String? tag}) {
+    final b = StringBuffer('A2R-SAT log — ${DateTime.now()}\n');
+    if (tag == null && prevSession.trim().isNotEmpty) {
+      b.writeln('===== المرة اللي فاتت (قبل ما التطبيق يتقفل أو يتفتح من جديد) =====');
+      b.writeln(prevSession.trimRight());
+      b.writeln('===== المرة دي =====');
+    }
+    for (final l in lines) {
+      if (tag == null || l.tag == tag) b.writeln(l);
+    }
+    return b.toString();
+  }
+
+  void clear() {
+    lines.clear();
+    notifyListeners();
+  }
+}
+
+Future<void> shareLog() async {
+  final dir = await getTemporaryDirectory();
+  final f = File('${dir.path}/a2r-sat-log.txt');
+  await f.writeAsString(AppLog.I.dump());
+  await SharePlus.instance.share(ShareParams(files: [XFile(f.path)], text: 'A2R-SAT log'));
+}
+
+class LogPage extends StatefulWidget {
+  const LogPage({super.key});
+  @override
+  State<LogPage> createState() => _LogPageState();
+}
+
+class _LogPageState extends State<LogPage> {
+  String? tag;
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('سجل التشخيص'), actions: [
+        IconButton(icon: const Icon(Icons.share), tooltip: 'شارك السجل', onPressed: shareLog),
+        IconButton(
+            icon: const Icon(Icons.delete_outline),
+            tooltip: 'امسح',
+            onPressed: () => AppLog.I.clear()),
+      ]),
+      body: Column(children: [
+        Padding(
+          padding: const EdgeInsets.all(6),
+          child: Wrap(spacing: 6, children: [
+            for (final t in [null, 'STB', 'PLAYER', 'APP', 'ERR'])
+              ChoiceChip(label: Text(t ?? 'الكل'), selected: tag == t, onSelected: (_) => setState(() => tag = t)),
+          ]),
+        ),
+        const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 10),
+          child: Text('الباسوردات بتتشال من السجل قبل الحفظ. لو حاجة مش شغالة، ابعت السجل ده.', style: TextStyle(fontSize: 12, color: kMuted)),
+        ),
+        Expanded(
+          child: ListenableBuilder(
+            listenable: AppLog.I,
+            builder: (c, _) {
+              final l = AppLog.I.lines.where((e) => tag == null || e.tag == tag).toList().reversed.toList();
+              return ListView.builder(
+                itemCount: l.length,
+                itemBuilder: (c, i) => Directionality(
+                  textDirection: TextDirection.ltr,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                    child: SelectableText(l[i].toString(), style: const TextStyle(fontFamily: 'monospace', fontSize: 11)),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ]),
+    );
+  }
+}
+
+/// زي A2R Home (chedit9): أدوات تعديل القايمة بتشتغل على قايمة مقرية دلوقتي من الريسيفر، مش النسخة المحفوظة
+class FreshGate extends StatefulWidget {
+  final Widget Function() builder;
+  const FreshGate({super.key, required this.builder});
+  @override
+  State<FreshGate> createState() => _FreshGateState();
+}
+
+class _FreshGateState extends State<FreshGate> {
+  bool? ok;
+  @override
+  void initState() {
+    super.initState();
+    _go();
+  }
+
+  Future<void> _go() async {
+    if (Rx.i.rxFresh && Rx.i.chans.isNotEmpty) {
+      ok = true;
+      return;
+    }
+    final r = await Rx.i.ensureFresh();
+    if (mounted) setState(() => ok = r);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (ok == true) return widget.builder();
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Text(ok == null ? 'بقرا القايمة من الريسيفر الأول علشان التعديل يبقى على أحدث نسخة…' : 'مقدرتش أقرا القايمة من الريسيفر — جرّب تاني',
+              textAlign: TextAlign.center, style: const TextStyle(fontSize: 13, color: kMuted)),
+          if (ok == false) ...[
+            const SizedBox(height: 10),
+            OutlinedButton(onPressed: () {
+              setState(() => ok = null);
+              _go();
+            }, child: const Text('جرّب تاني')),
+          ],
+        ]),
+      ),
+    );
   }
 }
 
@@ -870,6 +1086,12 @@ class Rx extends ChangeNotifier {
   String playing = '';
   int listAt = 0;
   int writes = 0;
+  // زي A2R Home (chedit9): القايمة بتفتح على طول من النسخة المحفوظة على الموبايل (لكل ريسيفر بالـS/N)
+  // وبتتحدّث من الريسيفر في الخلفية بس لو محتاجة (أقدم من 10 دقايق / الريسيفر قال إنها اتغيرت 2002 / فاضية)
+  bool fromSaved = false; // اللي ظاهر دلوقتي النسخة المحفوظة
+  bool rxFresh = false; // اتقرت من الريسيفر في الاتصال ده ومفيش 2002 بعدها
+  bool bgLoad = false; // بيحدّث في الخلفية
+  int last2002 = 0;
   List<RxSaved> saved = const [];
 
   GmClient? get client => _c;
@@ -1177,16 +1399,25 @@ class Rx extends ChangeNotifier {
         } catch (_) {}
       }
       final cl = GmClient(h);
+      cl.onNotify = (t) => _onNotify(cl, t);
       final inf = await cl.connect();
+      final prevKey = snKey;
       _c = cl;
       cl.addListener(_onClient);
       parked = false;
       _armIdle();
       touch();
-      chans = const [];
-      sats = const [];
-      tps = const [];
-      playing = '';
+      final newKey = inf.serial.isNotEmpty ? inf.serial : 'ip_$h';
+      if (prevKey != newKey || chans.isEmpty) {
+        // ريسيفر تاني (أو أول مرة): قايمته مش بتاعة ده
+        chans = const [];
+        sats = const [];
+        tps = const [];
+        playing = '';
+        listAt = 0;
+        fromSaved = false;
+      }
+      rxFresh = false; // اتصال جديد — الريسيفر ممكن يكون اتغير وإنت مش هنا
       AppLog.add('APP', 'اتصال بـ $h — ${inf.model} / ${inf.serial}');
       await _remember(h, inf);
       // v2: نفس مفاتيح A2R Home — الصفحات المنقولة (المؤقتات/المجموعات/الطبق/تطبيق الملف) والاتصال التلقائي بيعتمدوا عليها
@@ -1195,8 +1426,11 @@ class Rx extends ChangeNotifier {
       unawaited(KnownStb.put(h, inf.model));
       unawaited(StbBook.upsert(h, inf.serial, inf.model).then((_) {}, onError: (_) {}));
       connecting = false;
+      AppLog.add('STB', 'متصل بـ $h • S/N ${inf.serial} • ${inf.model}');
+      if (chans.isEmpty) await loadSavedList();
       notifyListeners();
-      await refresh();
+      unawaited(refreshPlaying());
+      maybeRefresh();
       startKeepalive();
       return null;
     } catch (e) {
@@ -1276,6 +1510,13 @@ class Rx extends ChangeNotifier {
   // ---- قراية ----
   Future<void> refresh({bool silent = false, bool wakeOk = false}) async {
     if (_c == null || loadingList) return;
+    if (bgLoad) {
+      if (silent) return; // في تحديث هادي شغال أصلاً
+      while (bgLoad) {
+        await Future.delayed(const Duration(milliseconds: 200)); // العادية بتستنى اللي شغالة وتقرا تاني (بعد أي تعديل)
+      }
+      if (_c == null || loadingList) return;
+    }
     if (silent && parked && !wakeOk) return; // v2: التحديث الهادي مايصحيش اتصال راكن
     final GmClient cl;
     try {
@@ -1287,26 +1528,125 @@ class Rx extends ChangeNotifier {
       }
       return;
     }
-    if (!silent) {
-      loadingList = true;
-      error = null;
-      notifyListeners();
-    }
+    final progressive = chans.isEmpty;
+    loadingList = !silent;
+    bgLoad = silent;
+    if (!silent) error = null;
+    notifyListeners();
+    if (silent) AppLog.add('STB', 'القنوات: بحدّث من الريسيفر في الخلفية (اللي ظاهر النسخة المحفوظة)');
     try {
-      chans = await cl.channels();
+      cl.onListPage = progressive
+          ? (soFar) {
+              if (chans.length >= soFar.length) return;
+              chans = List.of(soFar);
+              notifyListeners();
+            }
+          : null;
+      final got = await cl.channels();
+      cl.onListPage = null;
+      if (got.isEmpty && chans.isNotEmpty && !progressive) {
+        AppLog.add('STB', 'LIST رجعت فاضية وقت التحديث — مسبتش القايمة المحفوظة');
+      } else {
+        chans = got;
+        rxFresh = got.isNotEmpty;
+        fromSaved = false;
+        if (got.isNotEmpty) unawaited(ChListCache.save(snKey, got, sats));
+      }
+      AppLog.add('STB', 'LIST النتيجة: ${got.length} قناة على ${cl.host}');
       try {
         st = await cl.state();
       } catch (_) {}
       try {
         playing = await cl.playingId() ?? '';
       } catch (_) {}
-      listAt = DateTime.now().millisecondsSinceEpoch;
+      if (!fromSaved) listAt = DateTime.now().millisecondsSinceEpoch;
     } catch (e) {
-      error = 'مقدرتش أقرا القايمة: ${errText(e)}';
-      AppLog.add('APP', error!);
+      cl.onListPage = null;
+      if (silent && chans.isNotEmpty) {
+        AppLog.add('STB', 'مقدرتش أحدّث من الريسيفر (${errText(e)}) — بتشوف النسخة المحفوظة');
+      } else {
+        error = 'مقدرتش أقرا القايمة: ${errText(e)}';
+        AppLog.add('APP', error!);
+      }
     }
     loadingList = false;
+    bgLoad = false;
     notifyListeners();
+  }
+
+  /// زي A2R Home: بتشوف النسخة المحفوظة ولا المقرية دلوقتي من الريسيفر
+  String get listState => bgLoad
+      ? 'بيحدّث من الريسيفر… (اللي قدامك النسخة المحفوظة${listAt > 0 ? ' من ${chStamp(listAt)}' : ''})'
+      : fromSaved
+          ? 'النسخة المحفوظة على الموبايل • ${listAt > 0 ? chStamp(listAt) : ''}'
+          : 'اتقرت ${fmtAgo(listAt)}';
+
+  /// زي A2R Home: النسخة المحفوظة على الموبايل للريسيفر ده (بتفتح على طول من غير ما نستنى الريسيفر)
+  Future<void> loadSavedList() async {
+    if (chans.isNotEmpty) return;
+    final sv = await ChListCache.load(snKey);
+    if (sv == null || sv.list.isEmpty || chans.isNotEmpty) return;
+    chans = sv.list;
+    if (sats.isEmpty) sats = sv.sats;
+    listAt = sv.at;
+    fromSaved = true;
+    rxFresh = false;
+    AppLog.add('STB', 'القنوات: فتحت النسخة المحفوظة (${sv.list.length} قناة • آخر تحديث من الريسيفر ${chStamp(sv.at)})');
+    notifyListeners();
+  }
+
+  /// زي A2R Home: محتاجين نقرا من الريسيفر دلوقتي؟ (فاضية / أقدم من 10 دقايق / الريسيفر قال إنها اتغيرت)
+  void maybeRefresh() {
+    if (_c == null || loadingList || bgLoad) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (chans.isEmpty) {
+      unawaited(refresh());
+    } else if (chBgRefreshNeeded(rxFresh: rxFresh, listAt: listAt, last2002: last2002, now: now)) {
+      if (GmClient.playerOpen > 0) {
+        AppLog.add('STB', 'القنوات: المشغّل مفتوح — التحديث من الريسيفر بعد ما تقفله');
+        return;
+      }
+      unawaited(refresh(silent: true, wakeOk: true));
+    } else {
+      AppLog.add('STB', 'القنوات: النسخة اللي معايا من ${chStamp(listAt)} (أقل من 10 دقايق) — مش هقرا من الريسيفر دلوقتي');
+    }
+  }
+
+  /// زي A2R Home: القناة الشغالة (طلب 3) — لو الطلب فشل نسيب اللي معانا
+  Future<void> refreshPlaying() async {
+    final cl = _c;
+    if (cl == null || !cl.connected) return;
+    try {
+      final got = await cl.playingId();
+      if (got != null && got != playing) {
+        playing = got;
+        final ch = chans.where((c) => c.id == got).firstOrNull;
+        AppLog.add('STB', 'القناة الشغالة اتغيرت: ${ch?.name ?? got}');
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
+  /// زي A2R Home: إشعارات الريسيفر — 2001 القناة اتغيرت • 2002 القايمة اتغيرت
+  void _onNotify(GmClient c, int t) {
+    AppLog.add('STB', 'notify $t');
+    if (!identical(c, _c)) return;
+    if (t == 2001) unawaited(refreshPlaying());
+    if (t == 2002) {
+      if (DateTime.now().millisecondsSinceEpoch < c.ownUntil) {
+        AppLog.add('STB', 'notify 2002 من الترتيب اللي لسه خالص — القايمة اتحدّثت خلاص، مش هقراها تاني');
+        return;
+      }
+      rxFresh = false;
+      last2002 = DateTime.now().millisecondsSinceEpoch;
+      if (c.quiet > 0) {
+        AppLog.add('STB', 'notify 2002 وقت الترتيب/التعديل — القايمة هتتقري مرة واحدة لما يخلص');
+      } else if (GmClient.playerOpen > 0 && chans.isNotEmpty) {
+        AppLog.add('STB', 'notify 2002 والمشغّل مفتوح — القايمة هتتحدّث بعد ما تقفله');
+      } else {
+        unawaited(refresh(silent: chans.isNotEmpty));
+      }
+    }
   }
 
   Future<void> loadSats() async {
@@ -1319,6 +1659,7 @@ class Rx extends ChangeNotifier {
     }
     try {
       sats = await cl.satellites();
+      if (sats.isNotEmpty && chans.isNotEmpty && !fromSaved) unawaited(ChListCache.save(snKey, chans, sats, at: listAt));
     } catch (e) {
       AppLog.add('APP', 'الأقمار: ${errText(e)}');
     }
@@ -1345,7 +1686,30 @@ class Rx extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// زي A2R Home (chedit9): قبل أي تعديل (ترتيب/مسح/اسم/قفل/نقل) لازم القايمة تبقى مقرية دلوقتي من الريسيفر — مش النسخة المحفوظة
+  Future<bool> ensureFresh() async {
+    while (bgLoad || loadingList) {
+      await Future.delayed(const Duration(milliseconds: 200));
+    }
+    if (rxFresh && chans.isNotEmpty) return true;
+    AppLog.add('STB', 'القنوات: تعديل → بقرا القايمة من الريسيفر الأول');
+    await refresh();
+    return rxFresh && chans.isNotEmpty;
+  }
+
+  StbChannel _freshOf(StbChannel ch) {
+    final n = chans.where((c) => c.id == ch.id && c.radio == ch.radio).firstOrNull;
+    if (n == null) throw StateError('«${ch.name}» مبقتش على الريسيفر (القايمة اتغيرت) — شوف القايمة الجديدة');
+    return n;
+  }
+
+  Future<void> _fresh() async {
+    if (!await ensureFresh()) throw StateError('مقدرتش أقرا القايمة من الريسيفر — جرّب تاني');
+  }
+
   Future<void> rename(StbChannel ch, String name) async {
+    await _fresh();
+    ch = _freshOf(ch);
     await (await _need()).renameChannel(ch, name);
     writes++;
     final i = chans.indexWhere((x) => x.id == ch.id);
@@ -1358,6 +1722,8 @@ class Rx extends ChangeNotifier {
 
   Future<void> remove(List<StbChannel> list) async {
     if (list.isEmpty) return;
+    await _fresh();
+    list = [for (final c in list) _freshOf(c)];
     await (await _need()).deleteChannels(list);
     writes++;
     final ids = {for (final c in list) c.id};
@@ -1367,16 +1733,22 @@ class Rx extends ChangeNotifier {
 
   Future<void> setLock(List<StbChannel> list) async {
     if (list.isEmpty) return;
+    await _fresh();
+    list = [for (final c in list) _freshOf(c)];
     await (await _need()).lockChannels(list);
     writes++;
   }
 
   Future<void> move(StbChannel ch, StbChannel target) async {
+    await _fresh();
+    ch = _freshOf(ch);
+    target = _freshOf(target);
     await (await _need()).moveChannel(ch, target);
     writes++;
   }
 
   Future<void> sort(int index, bool radio) async {
+    await _fresh();
     await (await _need()).sortBy(index, radio);
     writes++;
   }
@@ -4173,22 +4545,26 @@ class SettingsPage extends StatelessWidget {
             Card2(
               child: Column(
                 children: [
-                  const Text('لو حاجة مش شغالة (زي قناة مش بتشتغل)، انسخ السجل وابعته — فيه رد الريسيفر على طلب البث.',
+                  const Text('لو حاجة مش شغالة (زي قناة مش بتشتغل)، ابعت السجل — بيتبعت ملف (زي A2R Home)، وفيه المرة اللي فاتت كمان لو التطبيق قفل.',
                       style: TextStyle(fontSize: 11, color: kMuted, height: 1.5)),
                   const SizedBox(height: 8),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton.icon(
-                      onPressed: () async {
-                        await AppLog.flush();
-                        final txt = AppLog.lines.isEmpty ? '(السجل فاضي)' : AppLog.lines.join('\n');
-                        await Clipboard.setData(ClipboardData(text: txt));
-                        if (context.mounted) snack(context, 'السجل اتنسخ (${AppLog.lines.length} سطر)');
-                      },
-                      icon: const Icon(Icons.copy_rounded, size: 16),
-                      label: const Text('انسخ السجل', style: TextStyle(fontSize: 12)),
+                  Row(children: [
+                    Expanded(
+                      child: FilledButton.icon(
+                        onPressed: () => shareLog(),
+                        icon: const Icon(Icons.share, size: 16),
+                        label: const Text('ابعت السجل', style: TextStyle(fontSize: 12)),
+                      ),
                     ),
-                  ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const LogPage())),
+                        icon: const Icon(Icons.article_outlined, size: 16),
+                        label: const Text('افتح السجل', style: TextStyle(fontSize: 12)),
+                      ),
+                    ),
+                  ]),
                 ],
               ),
             ),
@@ -4591,7 +4967,7 @@ class _HomePageState extends State<HomePage> {
             if (rx.chans.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(top: 6),
-                child: Text('${rx.tvList.length} قناة تلفزيون · ${rx.radioList.length} راديو · اتقرت ${fmtAgo(rx.listAt)}',
+                child: Text('${rx.tvList.length} قناة تلفزيون · ${rx.radioList.length} راديو · ${rx.listState}',
                     style: const TextStyle(fontSize: 9.5, color: kMuted)),
               ),
           ],
@@ -5217,17 +5593,22 @@ class _ChannelsPageState extends State<ChannelsPage> {
   void initState() {
     super.initState();
     satSel = Store.p.getInt('ch_sat') ?? -1;
-    // تحديث في الخلفية طول ما الشاشة مفتوحة — من غير سبينر ومن غير ما نزاحم طلب شغال
-    _bg = Timer.periodic(const Duration(seconds: 40), (_) {
+    // زي A2R Home (chedit7/chedit9): طول ما القايمة مفتوحة بنسأل عن القناة الشغالة بس (طلب 3) كل 10 ثواني —
+    // مش بنقرا القايمة كلها تاني. القايمة نفسها بتتقري لما تكون فاضية / أقدم من 10 دقايق / الريسيفر يقول إنها اتغيرت (2002).
+    _bg = Timer.periodic(const Duration(seconds: 10), (_) {
       final rx = Rx.i;
-      if (!mounted || !rx.ok || rx.loadingList) return;
-      rx.refresh(silent: true);
+      if (!mounted || !rx.ok || rx.parked) return;
+      unawaited(rx.refreshPlaying());
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
       final rx = Rx.i;
+      AppLog.add('STB', 'فتحت «القنوات» (${rx.chans.length} قناة)');
+      AppLog.flush(sync: true);
       if (!mounted || !rx.ok) return;
-      if (rx.sats.isEmpty) rx.loadSats();
-      if (!rx.loadingList) rx.refresh(silent: true, wakeOk: true);
+      if (rx.chans.isEmpty) await rx.loadSavedList();
+      if (!mounted) return;
+      if (rx.sats.isEmpty) unawaited(rx.loadSats());
+      rx.maybeRefresh();
     });
   }
 
@@ -5337,7 +5718,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
                 children: [
                   Text('${list.length} قناة', style: const TextStyle(fontSize: 10, color: kMuted)),
                   const Spacer(),
-                  Text('اتقرت ${fmtAgo(rx.listAt)}', style: const TextStyle(fontSize: 10, color: kMuted)),
+                  Text(rx.listState, style: const TextStyle(fontSize: 10, color: kMuted)),
                   if (rx.parked) const Text(' · مفصول مؤقتاً', style: TextStyle(fontSize: 10, color: kMuted)),
                   const SizedBox(width: 4),
                   _moreMenu(context, rx),
@@ -5441,12 +5822,8 @@ class _ChannelsPageState extends State<ChannelsPage> {
       i = 0;
     }
     try {
-      final u = await Rx.i.streamUrl(ch);
-      if (!context.mounted) return;
-      if (u == null) {
-        snack(context, 'الريسيفر مردّش برابط بث للقناة دي');
-        return;
-      }
+      // زي A2R Home بالظبط: المشغل نفسه بيغيّر القناة على الريسيفر الأول وبعدين بيطلب البث (1009) مرة واحدة.
+      // قبل كده كنا بنطلب 1009 هنا كمان قبل المشغل → طلبين بث ورا بعض للقناة (ممكن يطلع صوت من غير صورة).
       Recent.add(ch);
       final cl = await Rx.i.ready();
       if (cl == null || !context.mounted) return;
@@ -5456,6 +5833,8 @@ class _ChannelsPageState extends State<ChannelsPage> {
           builder: (_) => StbPlayerPage(gm: cl, list: list, index: i),
         ),
       );
+      // زي A2R Home: التحديث اللي اتأجل وقت المشغّل (لو محتاجه)
+      if (GmClient.playerOpen == 0) Rx.i.maybeRefresh();
     } catch (e) {
       if (context.mounted) snack(context, errText(e));
     }
@@ -5929,7 +6308,7 @@ class _CleanupPageState extends State<CleanupPage> {
                       children: [
                         const Text('الخطة بتتحسب من القايمة اللي على الريسيفر دلوقتي', style: TextStyle(fontSize: 11, color: kMuted, height: 1.5)),
                         const SizedBox(height: 4),
-                        Text('${rx.chans.length} قناة · اتقرت ${fmtAgo(rx.listAt)}', style: const TextStyle(fontSize: 10, color: kMuted)),
+                        Text('${rx.chans.length} قناة · ${rx.listState}', style: const TextStyle(fontSize: 10, color: kMuted)),
                       ],
                     ),
                   ),
@@ -19088,14 +19467,14 @@ class _PlaybackPageState extends State<PlaybackPage> {
       url = null;
     });
     try {
-      final u = await Rx.i.streamUrl(ch);
+      // زي A2R Home: من غير طلب بث (1009) قبل المشغل — المشغل بيطلبه بنفسه بعد ما يظبط القناة على الريسيفر
+      final cl0 = await Rx.i.ready();
       if (!mounted) return;
       setState(() {
-        url = u;
         busy = false;
-        err = u == null ? 'الريسيفر مردّش برابط بث للقناة دي' : null;
+        err = cl0 == null ? 'مش متصل بالريسيفر' : null;
       });
-      if (u != null && mounted) {
+      if (cl0 != null && mounted) {
         await Navigator.push(
           context,
           MaterialPageRoute(builder: (_) {
@@ -19106,6 +19485,7 @@ class _PlaybackPageState extends State<PlaybackPage> {
             return StbPlayerPage(gm: cl, list: pl, index: pi < 0 ? 0 : pi);
           }),
         );
+        if (GmClient.playerOpen == 0) Rx.i.maybeRefresh();
       }
     } catch (e) {
       if (mounted) {
@@ -22271,14 +22651,14 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
         if (gmo == null) {
           return const Center(child: Padding(padding: EdgeInsets.all(24), child: Text('اتصل بالريسيفر الأول من تبويب القنوات', style: TextStyle(fontSize: 13, color: kMuted))));
         }
-        return ChannelOrganizerPage(
+        return FreshGate(builder: () => ChannelOrganizerPage(
           gm: gmo,
           channels: Rx.i.chans,
           radio: false,
           onChanged: () async {
             await Rx.i.refresh();
           },
-        );
+        ));
       case 'sats':
         return const SatsPage();
       case 'security':
@@ -22596,7 +22976,7 @@ String stbHwdecMode() {
 /// chedit7: الريسيفر فيه تيونر واحد → بيبث للموبايل القناة اللي شغالة عليه بس. قبل التشغيل نغيّرها عليه (1000) — auto / ask / no
 String stbZapMode() {
   final v = _spGetH(() => Store.p.getString('stb_zap_first'));
-  return v == 'ask' || v == 'no' ? v! : 'ask'; // A2R-SAT: الافتراضي «اسألني» بدل «تلقائي» — مفيش كتابة على الريسيفر من غير تأكيد
+  return v == 'ask' || v == 'no' ? v! : 'auto'; // زي A2R Home: الافتراضي «تلقائي» (أحمد 2026-12-08: «زي هوم»)
 }
 
 const kZapLabels = {
