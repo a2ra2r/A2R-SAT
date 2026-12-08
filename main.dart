@@ -1312,6 +1312,14 @@ class Native {
       await _ch.invokeMethod('multicastLock', {'on': _locks > 0});
     } catch (_) {}
   }
+
+  static Future<bool> openVideo(String url) async {
+    try {
+      return await _ch.invokeMethod('openVideo', {'url': url}) == true;
+    } catch (_) {
+      return false;
+    }
+  }
 }
 
 /// لو الريسيفر رجّع رابط بث بعنوان IP تاني، نصلحه لعنوان الريسيفر اللي متوصلين بيه
@@ -3781,6 +3789,30 @@ class SettingsPage extends StatelessWidget {
         return ListView(
           padding: const EdgeInsets.fromLTRB(14, 2, 14, 16),
           children: [
+            const Hdr('السجل'),
+            Card2(
+              child: Column(
+                children: [
+                  const Text('لو حاجة مش شغالة (زي قناة مش بتشتغل)، انسخ السجل وابعته — فيه رد الريسيفر على طلب البث.',
+                      style: TextStyle(fontSize: 11, color: kMuted, height: 1.5)),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: () async {
+                        await AppLog.flush();
+                        final txt = AppLog.lines.isEmpty ? '(السجل فاضي)' : AppLog.lines.join('\n');
+                        await Clipboard.setData(ClipboardData(text: txt));
+                        if (context.mounted) snack(context, 'السجل اتنسخ (${AppLog.lines.length} سطر)');
+                      },
+                      icon: const Icon(Icons.copy_rounded, size: 16),
+                      label: const Text('انسخ السجل', style: TextStyle(fontSize: 12)),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
             const Hdr('المكتبة'),
             Card2(
               child: Column(
@@ -4656,15 +4688,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
         borderRadius: BorderRadius.circular(12),
         child: InkWell(
           borderRadius: BorderRadius.circular(12),
-          onTap: () async {
-            try {
-              await rx.zap(ch);
-              Recent.add(ch);
-              if (context.mounted) snack(context, 'فتحت: ${ch.name}');
-            } catch (e) {
-              if (context.mounted) snack(context, errText(e));
-            }
-          },
+          onTap: () => _watch(context, ch),
           onLongPress: () => _actions(context, ch),
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
@@ -4705,6 +4729,38 @@ class _ChannelsPageState extends State<ChannelsPage> {
         child: Text(t, style: TextStyle(fontSize: 8, fontWeight: FontWeight.w700, color: c)),
       );
 
+  /// تشغيل القناة جوه التطبيق: بنجيب رابط البث من الريسيفر وبعدين بنفتح المشغل
+  /// بالقايمة كلها، فالتنقل بين القنوات بيتم جوه المشغل (نفس A2R-Home).
+  Future<void> _watch(BuildContext context, StbChannel ch) async {
+    if (!Rx.i.ok) {
+      snack(context, 'مش متصل بالريسيفر — وصّل من الرئيسية الأول');
+      return;
+    }
+    final list = Rx.i.chans.where((c) => c.radio == ch.radio).toList();
+    var i = list.indexWhere((c) => c.id == ch.id);
+    if (i < 0) {
+      list.insert(0, ch);
+      i = 0;
+    }
+    try {
+      final u = await Rx.i.streamUrl(ch);
+      if (!context.mounted) return;
+      if (u == null) {
+        snack(context, 'الريسيفر مردّش برابط بث للقناة دي');
+        return;
+      }
+      Recent.add(ch);
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => StbPlayerPage(gm: Rx.i.client!, list: list, index: i),
+        ),
+      );
+    } catch (e) {
+      if (context.mounted) snack(context, errText(e));
+    }
+  }
+
   void _actions(BuildContext context, StbChannel ch) {
     showModalBottomSheet<void>(
       context: context,
@@ -4724,6 +4780,20 @@ class _ChannelsPageState extends State<ChannelsPage> {
               child: Text('قناة ${Rx.i.numOf(ch)} · ${ch.radio ? 'راديو' : 'تلفزيون'}${ch.hd ? ' · HD' : ''}',
                   style: const TextStyle(fontSize: 10, color: kMuted)),
             ),
+            _act(c, Icons.play_circle_outline_rounded, 'شغّل على الموبايل', () {
+              Navigator.of(c).pop();
+              _watch(context, ch);
+            }),
+            _act(c, Icons.live_tv_rounded, 'شغّل على الريسيفر', () async {
+              Navigator.of(c).pop();
+              try {
+                await Rx.i.zap(ch);
+                Recent.add(ch);
+                if (context.mounted) snack(context, 'فتحت: ${ch.name}');
+              } catch (e) {
+                if (context.mounted) snack(context, errText(e));
+              }
+            }),
             _act(c, Icons.drive_file_rename_outline_rounded, 'غيّر الاسم', () {
               Navigator.of(c).pop();
               _rename(context, ch);
@@ -6137,6 +6207,13 @@ class BinFile {
   bool tpPolH(int i) => lay.tpSz >= 20 && raw[tpRec(i) + polOff] == 1;
   int tpSat(int i) => lay.tpSz >= 20 ? raw[tpRec(i) + 25] : 0;
 
+  /// اسم مزوّد الخدمة اللي جوه سجل التردد (16 بايت في التخطيطات الكبيرة).
+  String tpName(int i) {
+    if (lay.tpSz < 32) return '';
+    final o = tpRec(i);
+    return decodeBinName(raw.sublist(o, o + 16));
+  }
+
   String satName(int i) {
     final o = satRec(i) + 4;
     return decodeBinName(raw.sublist(o, o + 20));
@@ -6468,6 +6545,73 @@ class BinDraft {
         final o = v.tpRec(i) + v.symOff;
         next[o] = sym & 0xFF;
         next[o + 1] = (sym >> 8) & 0xFF;
+      },
+    );
+  }
+
+  /// استقطاب التردد: 1 = أفقي H، 0 = رأسي V (نفس البايت اللي القارئ بيقراه).
+  bool setTpPol(int i, bool h) {
+    if (i < 0 || i >= view.tps) return false;
+    // التخطيطات الصغيرة (سجل تردد 16 بايت) القارئ مش بياخد منها الاستقطاب،
+    // فمش بنكتب بايت القارئ مش بيقراه.
+    if (view.lay.tpSz < 20) return false;
+    if (view.tpPolH(i) == h) return false;
+    final fr = view.tpFreq(i);
+    return _apply(
+      'استقطاب $fr ميجا: ${h ? 'أفقي H' : 'رأسي V'}',
+      (next, v) {
+        next[v.tpRec(i) + v.polOff] = h ? 1 : 0;
+      },
+    );
+  }
+
+  /// اسم مزوّد الخدمة جوه سجل التردد (16 بايت، نفس ترميز الأسماء).
+  bool renameTp(int i, String name) {
+    if (i < 0 || i >= view.tps) return false;
+    if (view.lay.tpSz < 32) return false;
+    final clean = name.trim();
+    final old = view.tpName(i);
+    if (clean == old) return false;
+    if (clean.isEmpty && old.isEmpty) return false;
+    return _apply(
+      'اسم تردد: «$old» ← «$clean»',
+      (next, v) {
+        final o = v.tpRec(i);
+        next.setRange(o, o + 16, encodeBinName(clean, 16));
+      },
+    );
+  }
+
+  /// اسم القمر (20 بايت بعد أول 4 بايت في سجل القمر).
+  bool setSatName(int i, String name) {
+    if (i < 0 || i >= view.satN) return false;
+    final clean = name.trim();
+    final old = view.satName(i);
+    if (clean == old) return false;
+    if (clean.isEmpty && old.isEmpty) return false;
+    return _apply(
+      'اسم قمر: «$old» ← «$clean»',
+      (next, v) {
+        final o = v.satRec(i) + 4;
+        next.setRange(o, o + 20, encodeBinName(clean, 20));
+      },
+    );
+  }
+
+  /// موقع القمر بأعشار الدرجة (70 = 7.0).
+  bool setSatAngle(int i, int tenths) {
+    if (i < 0 || i >= view.satN) return false;
+    if (tenths < 0 || tenths > 1800) return false;
+    if (view.satAngle(i) == tenths) return false;
+    final old = view.satAngle(i);
+    return _apply(
+      'موقع قمر: ${(old / 10).toStringAsFixed(1)}° ← ${(tenths / 10).toStringAsFixed(1)}°',
+      (next, v) {
+        final o = v.satRec(i) + 24;
+        next[o] = tenths & 0xFF;
+        next[o + 1] = (tenths >> 8) & 0xFF;
+        next[o + 2] = 0;
+        next[o + 3] = 0;
       },
     );
   }
@@ -7138,31 +7282,52 @@ class _EditorPageState extends State<EditorPage> {
     final d = _d!;
     final f = TextEditingController(text: '${tp.freq}');
     final s = TextEditingController(text: '${tp.sym}');
+    final pn = TextEditingController(text: v.tpName(tp.index));
+    final hasName = v.lay.tpSz >= 32;
+    final canPol = v.lay.tpSz >= 20;
+    var polH = tp.polH;
     final ok = await showDialog<bool>(
       context: context,
-      builder: (c) => AlertDialog(
-        backgroundColor: kSurface,
-        title: Text('تردد ${tp.index + 1}', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: f,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'التردد (ميجا)', helperText: '2800 لـ 14000'),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: s,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'معدل الترميز', helperText: '1000 لـ 45000'),
-            ),
+      builder: (c) => StatefulBuilder(
+        builder: (c, setD) => AlertDialog(
+          backgroundColor: kSurface,
+          title: Text('تردد ${tp.index + 1}', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: f,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(labelText: 'التردد (ميجا)', helperText: '2800 لـ 14000'),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: s,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(labelText: 'معدل الترميز', helperText: '1000 لـ 45000'),
+              ),
+              if (hasName) ...[
+                const SizedBox(height: 8),
+                TextField(
+                  controller: pn,
+                  maxLength: 15,
+                  decoration: const InputDecoration(labelText: 'اسم مزوّد الخدمة', counterText: ''),
+                ),
+              ],
+              if (canPol)
+                Row(
+                  children: [
+                    Switch(value: polH, onChanged: (x) => setD(() => polH = x)),
+                    Expanded(child: Text(polH ? 'استقطاب: أفقي H' : 'استقطاب: رأسي V', style: const TextStyle(fontSize: 12))),
+                  ],
+                ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(c).pop(false), child: const Text('إلغاء')),
+            FilledButton(onPressed: () => Navigator.of(c).pop(true), child: const Text('تم')),
           ],
         ),
-        actions: [
-          TextButton(onPressed: () => Navigator.of(c).pop(false), child: const Text('إلغاء')),
-          FilledButton(onPressed: () => Navigator.of(c).pop(true), child: const Text('تم')),
-        ],
       ),
     );
     if (ok != true) return;
@@ -7181,6 +7346,74 @@ class _EditorPageState extends State<EditorPage> {
         did = true;
       } else {
         snack(context, 'معدل الترميز لازم يكون بين 1000 و 45000.');
+      }
+    }
+    if (hasName && pn.text.trim() != v.tpName(tp.index)) {
+      if (d.renameTp(tp.index, pn.text)) {
+        did = true;
+      } else {
+        snack(context, 'اسم المزوّد ما اتغيرش.');
+      }
+    }
+    if (canPol && polH != tp.polH) {
+      if (d.setTpPol(tp.index, polH)) {
+        did = true;
+      } else {
+        snack(context, 'الاستقطاب ما اتغيرش.');
+      }
+    }
+    if (did) setState(() {});
+  }
+
+  Future<void> _satSheet(BinFile v, BinSat st) async {
+    final d = _d!;
+    final nm = TextEditingController(text: st.name);
+    final ang = TextEditingController(text: (st.angle / 10).toStringAsFixed(1));
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        backgroundColor: kSurface,
+        title: Text('قمر ${st.index + 1}', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: nm,
+              maxLength: 19,
+              decoration: const InputDecoration(labelText: 'اسم القمر', counterText: ''),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: ang,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(labelText: 'الموقع بالدرجة', helperText: 'مثال 7.0 — من 0 لـ 180'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(c).pop(false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.of(c).pop(true), child: const Text('تم')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    var did = false;
+    if (nm.text.trim() != st.name) {
+      if (d.setSatName(st.index, nm.text)) {
+        did = true;
+      } else {
+        snack(context, 'اسم القمر ما اتغيرش.');
+      }
+    }
+    final a = double.tryParse(ang.text.trim().replaceAll(',', '.'));
+    if (a != null) {
+      final t = (a * 10).round();
+      if (t != st.angle) {
+        if (d.setSatAngle(st.index, t)) {
+          did = true;
+        } else {
+          snack(context, 'الموقع لازم يكون بين 0 و 180 درجة.');
+        }
       }
     }
     if (did) setState(() {});
@@ -8053,6 +8286,7 @@ class _EditorPageState extends State<EditorPage> {
   }
 
   Widget _tpRow(BinFile v, BinTp tp) {
+    final pn = v.tpName(tp.index);
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
       child: Card2(
@@ -8066,7 +8300,7 @@ class _EditorPageState extends State<EditorPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text('${tp.freq} ميجا · ${tp.polH ? 'أفقي H' : 'رأسي V'}', style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: Colors.white)),
-                  Text('ترميز ${tp.sym} · ${tp.sat < v.satN ? v.satName(tp.sat) : 'قمر ${tp.sat}'}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 9.5, color: kMuted)),
+                  Text('${pn.isEmpty ? 'بدون مزوّد' : pn} · ترميز ${tp.sym} · ${tp.sat < v.satN ? v.satName(tp.sat) : 'قمر ${tp.sat}'}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 9.5, color: kMuted)),
                 ],
               ),
             ),
@@ -8081,6 +8315,7 @@ class _EditorPageState extends State<EditorPage> {
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
       child: Card2(
+        onTap: () => _satSheet(_d!.view, s),
         pad: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
         child: Row(
           children: [
@@ -17346,7 +17581,13 @@ class _PlaybackPageState extends State<PlaybackPage> {
       if (u != null && mounted) {
         await Navigator.push(
           context,
-          MaterialPageRoute(builder: (_) => PlayerPage(url: u, title: ch.name, receiver: Rx.i.info?.model ?? '', chRaw: ch.raw, chId: ch.id)),
+          MaterialPageRoute(builder: (_) {
+            final pl = Rx.i.chans.where((c) => c.radio == ch.radio).toList();
+            final pi = pl.indexWhere((c) => c.id == ch.id);
+            final cl = Rx.i.client;
+            if (cl == null) return const SizedBox.shrink();
+            return StbPlayerPage(gm: cl, list: pl, index: pi < 0 ? 0 : pi);
+          }),
         );
       }
     } catch (e) {
@@ -17439,7 +17680,6 @@ class _PlaybackPageState extends State<PlaybackPage> {
 // زي Home بالظبط: نفس اليوزر-إيجنت بتاع G-MScreen، ونفس اختيار تراكات الصوت،
 // بس من غير تسجيل ومن غير تصليح PMT (دي حاجات مشغل mpv بس).
 
-const String kGmStreamUA = 'AppleCoreMedia/1.0.0.9A405 (iPad; U; CPU OS 5_0_1 like Mac OS X; zh_cn)';
 
 class PlayerPageExo extends StatefulWidget {
   final String url;
@@ -17606,8 +17846,7 @@ class _PlayerPageExoState extends State<PlayerPageExo> {
 
 // ===== تراكات الصوت (Home 31720-31799) =====
 extension _IfEmpty on String {
-  String ifEmpty(String v) => isEmpty ? v : this;
-}
+  String ifEmptyS(String v) => isEmpty ? v : this;}
 
 class ChAudio {
   final String id;
@@ -18709,32 +18948,6 @@ class _TllPageState extends State<TllPage> {
 // من غير البروكسي المحلي والتسجيل اللي في Home.
 
 /// ضبط mpv زي A2R Home بالظبط.
-class MpvTune {
-  /// على أندرويد media_kit بيستخدم vo=gpu؛ «mediacodec» المباشر محتاج سطح خاص،
-  /// فبنستخدم «mediacodec-copy» (فك بالكارت ونسخ الصورة) وmpv بيرجع للمعالج لوحده لو فشل.
-  static String hwdecFor(String mode) => mode == 'sw' ? 'no' : (mode == 'hw' ? 'mediacodec' : 'mediacodec-copy');
-  static String? voFor(String mode) => mode == 'hw' ? 'mediacodec_embed' : null;
-
-  static int bufBytes(int? ramMb) {
-    const mib = 1024 * 1024;
-    if (ramMb == null || ramMb <= 0) return 32 * mib;
-    if (ramMb <= 2048) return 24 * mib;
-    if (ramMb <= 3072) return 40 * mib;
-    return 64 * mib;
-  }
-
-  static int? ramMb() {
-    try {
-      for (final l in File('/proc/meminfo').readAsLinesSync()) {
-        if (l.startsWith('MemTotal:')) {
-          final kb = int.tryParse(l.replaceAll(RegExp(r'[^0-9]'), ''));
-          if (kb != null) return kb ~/ 1024;
-        }
-      }
-    } catch (_) {}
-    return null;
-  }
-}
 
 class PlayerPage extends StatefulWidget {
   final String url;
@@ -18744,12 +18957,34 @@ class PlayerPage extends StatefulWidget {
   /// بيانات القناة زي ما جت من الريسيفر (فيها VideoPID/AudioArray/PMTPID) — بيها يتصلّح الـ PMT لو ناقص
   final Map<String, dynamic>? chRaw;
   final String chId;
-  const PlayerPage({super.key, required this.url, required this.title, this.receiver = '', this.chRaw, this.chId = ''});
+  /// قايمة القنوات اللي بنتنقل بينها جوه المشغل (زي A2R-Home). فاضية = قناة واحدة.
+  final List<StbChannel>? list;
+  final int index;
+  const PlayerPage(
+      {super.key,
+      required this.url,
+      required this.title,
+      this.receiver = '',
+      this.chRaw,
+      this.chId = '',
+      this.list,
+      this.index = 0});
   @override
   State<PlayerPage> createState() => _PlayerPageState();
 }
 
 class _PlayerPageState extends State<PlayerPage> {
+  late String _url = widget.url;
+  late int _idx = widget.index;
+  bool _switching = false;
+  bool _autoSw = false;
+  bool _autoExo = false;
+  StbChannel? get _ch {
+    final l = widget.list;
+    if (l == null || _idx < 0 || _idx >= l.length) return null;
+    return l[_idx];
+  }
+
   mk.Player? _p;
   mkv.VideoController? _vc;
   final _subs = <StreamSubscription>[];
@@ -18810,7 +19045,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _subs.add(p.stream.error.listen((e) {
         if (mounted && e.isNotEmpty) setState(() => _err = e);
       }));
-      var play = widget.url;
+      var play = _url;
       try {
         final spec = _spec;
         final px = StreamTeeProxy(
@@ -18833,7 +19068,32 @@ class _PlayerPageState extends State<PlayerPage> {
       if (_fixNow && widget.chId.isNotEmpty) StbPmtFixMemo.set(widget.chId, true);
       AppLog.add('PLAYER', 'بدأ ${widget.title} — فك التشفير $_mode${_fixNow ? ' • بتصليح الـ PMT' : ''}');
     } catch (e) {
-      AppLog.add('PLAYER', 'فشل البدء: $e');
+      AppLog.add('PLAYER', 'فشل البدء ($_mode): $e');
+      // سلسلة احتياط زي A2R-Home: هاردوير ← سوفتوير ← مشغل تاني (video_player)
+      if (!_autoSw && _mode != 'sw') {
+        _autoSw = true;
+        await _disposePlayer();
+        if (mounted) {
+          setState(() {
+            _mode = 'sw';
+            _err = null;
+          });
+        }
+        AppLog.add('PLAYER', 'بحاول تاني بفك الترميز بالسوفتوير');
+        await _start();
+        return;
+      }
+      if (!_autoExo) {
+        _autoExo = true;
+        AppLog.add('PLAYER', 'بفتح المشغل التاني (video_player)');
+        if (mounted) {
+          await _disposePlayer();
+          Navigator.of(context).pushReplacement(
+            MaterialPageRoute(builder: (_) => PlayerPageExo(url: _url, title: _title)),
+          );
+          return;
+        }
+      }
       if (mounted) setState(() => _err = 'المشغل مقدرش يبدأ: $e');
     } finally {
       if (mounted) setState(() => _starting = false);
@@ -19040,8 +19300,68 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
+  String get _title => _ch != null && _ch!.name.isNotEmpty ? _ch!.name : widget.title;
+
+  /// تبديل القناة جوه المشغل: بنجيب رابط البث الجديد من الريسيفر وبعدين بنعيد التشغيل.
+  Future<void> _go(int d) async {
+    final l = widget.list;
+    if (l == null || _switching) return;
+    final n = _idx + d;
+    if (n < 0 || n >= l.length) {
+      toast(context, d > 0 ? 'دي آخر قناة في القايمة' : 'دي أول قناة في القايمة');
+      return;
+    }
+    setState(() => _switching = true);
+    try {
+      final u = await Rx.i.streamUrl(l[n]);
+      if (u == null) {
+        if (mounted) toast(context, 'الريسيفر مردّش برابط بث للقناة دي');
+        return;
+      }
+      await _disposePlayer();
+      if (!mounted) return;
+      setState(() {
+        _idx = n;
+        _url = u;
+        _err = null;
+        _needFix = false;
+        _try = 0;
+        _autoSw = false;
+        _autoExo = false;
+      });
+      await _start();
+    } catch (e) {
+      if (mounted) toast(context, errText(e));
+    } finally {
+      if (mounted) setState(() => _switching = false);
+    }
+  }
+
+  Future<void> _pick() async {
+    final l = widget.list;
+    if (l == null) return;
+    final k = await showModalBottomSheet<int>(
+      context: context,
+      backgroundColor: kSurface,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      builder: (c) => SafeArea(
+        child: ListView.builder(
+          itemCount: l.length,
+          itemBuilder: (c, i) => ListTile(
+            dense: true,
+            leading: Text('${i + 1}', style: const TextStyle(fontSize: 11, color: kMuted)),
+            title: Text(l[i].name.isEmpty ? '(بدون اسم)' : l[i].name, style: TextStyle(fontSize: 12.5, color: i == _idx ? kGold : Colors.white)),
+            onTap: () => Navigator.of(c).pop(i),
+          ),
+        ),
+      ),
+    );
+    if (k == null || k == _idx) return;
+    await _go(k - _idx);
+  }
+
   Future<void> _external() async {
-    final ok = await launchUrl(Uri.parse(widget.url), mode: LaunchMode.externalApplication);
+    final ok = await launchUrl(Uri.parse(_url), mode: LaunchMode.externalApplication);
     if (!ok && mounted) toast(context, 'مفيش تطبيق على الموبايل يقدر يفتح الرابط ده');
   }
 
@@ -19057,12 +19377,29 @@ class _PlayerPageState extends State<PlayerPage> {
           title: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(widget.title, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+              Text(_title, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
               if (widget.receiver.isNotEmpty)
                 Text(widget.receiver, style: const TextStyle(fontSize: 10.5, color: kMuted)),
             ],
           ),
           actions: [
+            if (widget.list != null) ...[
+              IconButton(
+                tooltip: 'القناة اللي قبل',
+                onPressed: _switching ? null : () => _go(-1),
+                icon: const Icon(Icons.skip_previous_rounded, size: 22),
+              ),
+              IconButton(
+                tooltip: 'القناة اللي بعد',
+                onPressed: _switching ? null : () => _go(1),
+                icon: const Icon(Icons.skip_next_rounded, size: 22),
+              ),
+              IconButton(
+                tooltip: 'قايمة القنوات',
+                onPressed: _switching ? null : _pick,
+                icon: const Icon(Icons.list_rounded, size: 22),
+              ),
+            ],
             IconButton(
               tooltip: 'المشغل الخارجي',
               onPressed: _external,
@@ -20550,3 +20887,2288 @@ class _NavBar extends StatelessWidget {
     );
   }
 }
+
+// ===== من A2R-Home: المشغّل والمحرّكات (منقول زي ما هو) =====
+String fmtBytes(num b) {
+  if (b < 1024) return '$b B';
+  if (b < 1024 * 1024) return '${(b / 1024).toStringAsFixed(1)} KB';
+  if (b < 1024 * 1024 * 1024) return '${(b / 1024 / 1024).toStringAsFixed(1)} MB';
+  return '${(b / 1024 / 1024 / 1024).toStringAsFixed(2)} GB';
+}
+
+class Native4 {
+  static const _ch = MethodChannel('a2r/native');
+
+  static Future<T?> _call<T>(String m, [Map<String, dynamic>? a]) async {
+    try {
+      return await _ch.invokeMethod<T>(m, a);
+    } catch (e) {
+      AppLog.add('ERR', 'native $m ✗ $e');
+      return null;
+    }
+  }
+
+  /// بيرجع "exact" أو "inexact"
+  static Future<String?> setAlarm(int id, DateTime at, Map<String, dynamic> task, {bool exact = true}) =>
+      _call<String>('setAlarm', {'id': id, 'at': at.millisecondsSinceEpoch, 'task': jsonEncode(task), 'exact': exact});
+  static Future<void> cancelAlarm(int id) => _call('cancelAlarm', {'id': id});
+
+  // ---- v2.0: ملفات من الكمبيوتر
+  static Future<String> deviceModel() async {
+    final m = (await _call<String>('deviceModel') ?? '').trim();
+    return m.isEmpty ? 'A2R Home' : m;
+  }
+
+  /// بينسخ الملف لـ Download/A2R (أندرويد 10+: MediaStore — أقدم: الفولدر العام لو فيه صلاحية، وإلا فولدر التطبيق)
+  static Future<({String uri, String path, String mime})?> saveDownload(String src, String name) async {
+    final r = await _call<Map<dynamic, dynamic>>('saveDownload', {'src': src, 'name': name});
+    if (r == null || r['ok'] != true) return null;
+    return (uri: '${r['uri'] ?? ''}', path: '${r['path'] ?? ''}', mime: '${r['mime'] ?? '*/*'}');
+  }
+
+  static Future<void> notifyFile(String title, String body, String uri, String mime) => _call('notifyFile', {'title': title, 'body': body, 'uri': uri, 'mime': mime});
+  static Future<bool> openUri(String uri, String mime) async => await _call<bool>('openUri', {'uri': uri, 'mime': mime}) == true;
+  static Future<void> askStorage() => _call('askStorage');
+  static Future<void> remoteNotif(bool on, {String title = 'ريموت الريسيفر'}) => _call('remoteNotif', {'on': on, 'title': title});
+  static Future<List<String>> voice({String prompt = 'قول الأمر', String lang = 'ar-EG'}) async {
+    final r = await _call<List<dynamic>>('voice', {'lang': lang, 'prompt': prompt});
+    return r?.map((e) => '$e').toList() ?? [];
+  }
+
+  static Future<bool> pinShortcut(String id, String label, String data) async => await _call<bool>('pinShortcut', {'id': id, 'label': label, 'data': data}) == true;
+  static Future<String?> initialAction() => _call<String>('initialAction');
+
+  /// الأوامر اللي جاية من أندرويد للتطبيق وهو مفتوح
+  static void listen({required Future<void> Function(String data) openChannel, required Future<void> Function(int key) notifKey}) {
+    _ch.setMethodCallHandler((c) async {
+      if (c.method == 'openChannel') await openChannel('${c.arguments}');
+      if (c.method == 'notifKey') await notifKey((c.arguments as num).toInt());
+      if (c.method == 'pipChanged') kPip.value = c.arguments == true;
+      return null;
+    });
+  }
+}
+
+String stbPlayerError(String raw) {
+  final r = raw.toLowerCase();
+  if (r.contains('timeout') || r.contains('مهلة')) return 'الريسيفر مبعتش صورة بعد ما استنيت 40 ثانية وحاولت مرتين — التفاصيل تحت';
+  if (r.contains('decoder') || r.contains('codec') || r.contains('format_unsupported') || r.contains('unrecognizedinputformat')) {
+    return 'الموبايل مش بيعرف يشغّل نوع الصورة/الصوت بتاع القناة دي — جرّب «مشغل خارجي» من ⋮ (VLC بيشغّلها)';
+  }
+  if (r.contains('connection') || r.contains('refused') || r.contains('unable to connect') || r.contains('http')) {
+    return 'مقدرتش أوصل لبث الريسيفر — اتأكد إنك على نفس الواي فاي';
+  }
+  return 'القناة مشتغلتش — جرّب تاني أو «مشغل خارجي» من ⋮';
+}
+
+/// v6: أوامر أندرويد للمشغل (صورة جوه صورة + الإضاءة) — من MainActivity في build.yml
+final ValueNotifier<bool> kPip = ValueNotifier<bool>(false);
+
+class PlayerNative {
+  static const _ch = MethodChannel('a2r/native');
+  static Future<bool> pip(int w, int h) async {
+    try {
+      return await _ch.invokeMethod<bool>('pip', {'w': w, 'h': h}) == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 0..1 ، أو -1 = إضاءة الموبايل العادية
+  static Future<bool> brightness(double v) async {
+    try {
+      return await _ch.invokeMethod<bool>('brightness', {'v': v}) == true;
+    } catch (_) {
+      return false;
+    }
+  }
+}
+
+/// قراية من Store من غير ما تقع لو لسه متجهزش (الاختبارات)
+T? _spGetH<T>(T? Function() f) {
+  try {
+    return f();
+  } catch (_) {
+    return null;
+  }
+}
+
+/// شكل الصورة في المشغل
+const kAspectModes = ['ملائم', 'ملء الشاشة', '16:9', '4:3'];
+const kZoomSteps = [1.0, 1.15, 1.3, 1.5];
+
+/// القناة اللي رقمها n في القايمة (رقم الريسيفر = index+1) — null لو مش موجودة
+int? playerIndexOfNumber(List<StbChannel> list, int n) {
+  final i = list.indexWhere((c) => c.index + 1 == n);
+  return i < 0 ? null : i;
+}
+
+/// الفلتر بتاع قايمة القنوات جوه المشغل: all / fav / recent / group:<name>
+List<int> playerFilter(List<StbChannel> list, String tab, String q, {Set<String> favs = const {}, List<String> recentKeys = const []}) {
+  bool hit(StbChannel c) => q.isEmpty || c.name.toLowerCase().contains(q.toLowerCase()) || '${c.index + 1}' == q;
+  if (tab == 'recent') {
+    return [
+      for (final k in recentKeys)
+        for (var i = 0; i < list.length; i++)
+          if (stbKey(list[i]) == k && hit(list[i])) i
+    ];
+  }
+  return [
+    for (var i = 0; i < list.length; i++)
+      if (hit(list[i]) &&
+          (tab == 'all' ||
+              (tab == 'fav' && (favs.contains(list[i].id) || list[i].fav)) ||
+              (tab.startsWith('group:') && StbPrefs.groupHas(tab.substring(6), list[i]))))
+        i
+  ];
+}
+
+/// الاستال: البث "شغال" بس الوقت مش بيتحرك — لازم نعيد الاتصال
+bool playerStalled({required bool playing, required Duration pos, required Duration lastPos, required int sameForMs}) => playing && pos == lastPos && sameForMs >= 10000;
+
+/// اليوزر-إيجنت اللي مشغل G-MScreen بيبعته للريسيفر وهو بيفتح رابط البث (mktvsmart.screen.ijk.c: setOption user_agent)
+/// hd1: رابط بث من الريسيفر (http://<ip>:8085/player.N)
+bool isStbStream(String u) => RegExp(r'^http://[^/]+:8085/player\.').hasMatch(u);
+
+const String kGmStreamUA = 'AppleCoreMedia/1.0.0.9A405 (iPad; U; CPU OS 5_0_1 like Mac OS X; zh_cn)';
+
+// ---------------- محرك تشغيل القنوات: الجديد (mpv/ffmpeg بيفك الصورة بنفسه) أو القديم (مشغل الموبايل) ----------------
+/// المشغّل اللي بيشغّل قنوات الريسيفر: 'mpv' = الجديد (الافتراضي) • 'exo' = القديم
+String stbEngineKind() => _spGetH(() => Store.p.getString('stb_engine')) == 'exo' ? 'exo' : 'mpv';
+
+/// chedit7: فك تشفير الصورة في المشغّل الجديد — auto (كارت الشاشة ولو منفعش المعالج) / hw (كارت الشاشة مباشر، تجريبي) / sw (المعالج بس)
+String stbHwdecMode() {
+  final v = _spGetH(() => Store.p.getString('stb_hwdec'));
+  return v == 'hw' || v == 'sw' ? v! : 'auto';
+}
+
+/// chedit7: الريسيفر فيه تيونر واحد → بيبث للموبايل القناة اللي شغالة عليه بس. قبل التشغيل نغيّرها عليه (1000) — auto / ask / no
+String stbZapMode() {
+  final v = _spGetH(() => Store.p.getString('stb_zap_first'));
+  return v == 'ask' || v == 'no' ? v! : 'ask'; // A2R-SAT: الافتراضي «اسألني» بدل «تلقائي» — مفيش كتابة على الريسيفر من غير تأكيد
+}
+
+const kZapLabels = {
+  'auto': 'تلقائي (يغيّرها لوحده)',
+  'ask': 'اسألني كل مرة',
+  'no': 'لا (شغّل من غير ما تغيّر)',
+};
+
+/// skip-same = الريسيفر شغال عليها أصلاً • skip-off = الإعداد «لا» • ask • zap
+String zapDecision(String mode, String? current, String target) {
+  if (mode == 'no') return 'skip-off';
+  if (current != null && current == target) return 'skip-same';
+  return mode == 'ask' ? 'ask' : 'zap';
+}
+
+const kHwdecLabels = {
+  'auto': 'تلقائي (كارت الشاشة، ولو منفعش المعالج)',
+  'hw': 'كارت الشاشة مباشر (أسرع — تجريبي)',
+  'sw': 'المعالج بس',
+};
+
+/// chedit7: إعدادات mpv للبث الحي من الريسيفر — حجز أكبر في الرام + فك بكارت الشاشة بطريقة بتنفع مع خرج الصورة بتاع التطبيق
+class MpvTune {
+  /// media_kit على أندرويد بيستخدم vo=gpu: «mediacodec» العادي محتاج سطح مباشر (ده «Both surface and native_window are NULL» في اللوج)
+  /// → «mediacodec-copy» بيفك بالكارت وينسخ الصورة؛ ولو فشل mpv بيرجع للمعالج لوحده
+  static String hwdecFor(String mode) => mode == 'sw' ? 'no' : (mode == 'hw' ? 'mediacodec' : 'mediacodec-copy');
+  static String? voFor(String mode) => mode == 'hw' ? 'mediacodec_embed' : null; // null = الافتراضي (gpu)
+
+  /// حجم الحجز حسب رام الموبايل (MB)
+  static int bufBytes(int? ramMb) {
+    const mib = 1024 * 1024;
+    if (ramMb == null || ramMb <= 0) return 32 * mib;
+    if (ramMb <= 2048) return 24 * mib;
+    if (ramMb <= 3072) return 40 * mib;
+    return 64 * mib;
+  }
+
+  /// hd1: إعدادات الفحص الأعمق (مرة واحدة بعد ما الفحص العادي يفشل) — القنوات العادية مش بتشوفها خالص
+  static Map<String, String> deepProbeProps(bool stb) => {
+        if (stb) 'demuxer-lavf-format': 'mpegts',
+        'demuxer-lavf-probesize': '10000000',
+        'demuxer-lavf-analyzeduration': '10',
+        'network-timeout': '30',
+      };
+
+  static Map<String, String> cacheProps(int? ramMb) => {
+        'cache': 'yes',
+        'cache-on-disk': 'no', // chedit6: «Failed to create file cache»
+        'cache-secs': '8',
+        'demuxer-readahead-secs': '8',
+        'demuxer-max-bytes': '${bufBytes(ramMb)}',
+        'demuxer-max-back-bytes': '${4 * 1024 * 1024}', // بث حي: مش محتاجين نرجع لورا كتير → رام أقل
+        'cache-pause': 'yes',
+        'cache-pause-initial': 'yes', // يستنى شوية بث في الأول قبل ما يبدأ → مايقطعش مع أول تهنيجة واي فاي
+        'cache-pause-wait': '1.5',
+        'framedrop': 'vo',
+        'video-sync': 'audio',
+        // المعالج: فك أسرع لقنوات HD (فرق الجودة بسيط) — مالهمش تأثير لما الكارت هو اللي بيفك
+        'vd-lavc-fast': 'yes',
+        'vd-lavc-skiploopfilter': 'nonref',
+        'vd-lavc-threads': '0',
+      };
+
+  static int? ramMb() {
+    try {
+      for (final l in File('/proc/meminfo').readAsLinesSync()) {
+        if (l.startsWith('MemTotal:')) {
+          final kb = int.tryParse(l.replaceAll(RegExp(r'[^0-9]'), ''));
+          return kb == null ? null : kb ~/ 1024;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static String decLabel(String cur) {
+    final c = cur.trim();
+    if (c.isEmpty || c == 'no') return 'المعالج';
+    return 'كارت الشاشة ($c)';
+  }
+
+  /// سطر الحالة اللي بيتكتب في اللوج كل 10 ثواني
+  static String statLine({required String dec, required int drops, required int dDrops, required int newDrops, required double cacheSec, required double mbps, required int stalls}) =>
+      'حالة: فك=$dec • فريمات وقعت ${drops + dDrops}${newDrops > 0 ? ' (+$newDrops)' : ''} • الحجز ${cacheSec.toStringAsFixed(1)}ث • البث ${mbps.toStringAsFixed(1)} Mbps • وقفات ${stalls}';
+}
+
+/// تراك صوت (لغة) بشكل واحد للمشغلين
+
+abstract class ChEngine extends ChangeNotifier {
+  String get kind; // 'mpv' / 'exo'
+  bool get isInitialized;
+  bool get isPlaying;
+  bool get isBuffering;
+  Size get size;
+  double get aspectRatio;
+  Duration get position;
+  bool get hasError;
+  String? get errorDescription;
+  bool get audioTracksSupported;
+  Future<void> initialize(Duration timeout);
+  Future<void> setVolume(double v); // 0..1
+  Future<void> play();
+  Future<void> pause();
+  Future<List<ChAudio>> audioTracks();
+  Future<void> selectAudio(String id);
+  Widget view(); // بيملا المساحة اللي يتحط فيها
+  Future<void> close();
+  /// v-ch5: تسجيل نفس البث اللي شغال (من غير اتصال تاني بالريسيفر). القديم (ExoPlayer) مبيعرفش
+  bool get canRecord => false;
+  /// [path] فاضي = وقّف التسجيل
+  Future<void> recSet(String path) async => throw UnsupportedError('التسجيل بالمشغّل الجديد بس');
+  /// extaudio: سرعة التشغيل (علشان الصورة تلحق لما التأخير يقل) — القديم مبيعرفش
+  bool get canSpeed => false;
+  Future<void> setSpeed(double s) async {}
+
+  static ChEngine create(String kind, String url, {bool deep = false, TsFixSpec? fix, TsFixSpec? watch}) => kind == 'exo' ? ExoChEngine(url) : MpvChEngine(url, deep: deep, fix: fix, watch: watch);
+}
+
+/// القديم: video_player (ExoPlayer) — بيعتمد على decoder الموبايل
+class ExoChEngine extends ChEngine {
+  final VideoPlayerController c;
+  ExoChEngine(String url)
+      : c = VideoPlayerController.networkUrl(
+          Uri.parse(url),
+          formatHint: url.contains('.m3u8') ? VideoFormat.hls : VideoFormat.other,
+          httpHeaders: const {'User-Agent': kGmStreamUA}, // نفس هوية مشغل G-MScreen (ijk user_agent)
+        );
+  @override
+  String get kind => 'exo';
+  @override
+  bool get isInitialized => c.value.isInitialized;
+  @override
+  bool get isPlaying => c.value.isPlaying;
+  @override
+  bool get isBuffering => c.value.isBuffering;
+  @override
+  Size get size => c.value.size;
+  @override
+  double get aspectRatio => c.value.aspectRatio;
+  @override
+  Duration get position => c.value.position;
+  @override
+  bool get hasError => c.value.hasError;
+  @override
+  String? get errorDescription => c.value.errorDescription;
+  @override
+  bool get audioTracksSupported => c.isAudioTrackSupportAvailable();
+  @override
+  Future<void> initialize(Duration timeout) async {
+    await c.initialize().timeout(timeout, onTimeout: () => throw TimeoutException('مهلة'));
+    c.addListener(notifyListeners);
+  }
+
+  @override
+  Future<void> setVolume(double v) => c.setVolume(v);
+  @override
+  Future<void> play() => c.play();
+  @override
+  Future<void> pause() => c.pause();
+  @override
+  Future<List<ChAudio>> audioTracks() async => [
+        for (final t in await c.getAudioTracks()) ChAudio(t.id, label: t.label, language: t.language, codec: t.codec, channels: t.channelCount, selected: t.isSelected),
+      ];
+  @override
+  Future<void> selectAudio(String id) => c.selectAudioTrack(id);
+  @override
+  Widget view() => VideoPlayer(c);
+  bool _closed = false;
+  @override
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    c.removeListener(notifyListeners);
+    await c.dispose();
+  }
+}
+
+/// chedit6: تسجيل القنوات. mpv بتاع media_kit (libmpv v1.1.7) معندوش ولا muxer خالص (اتأكدنا من المكتبة نفسها: 74 demuxer و0 muxer)
+/// → «stream-record» عمره ما هيشتغل («Output format not found» والملف 0 بايت).
+/// الحل: التطبيق نفسه بيفتح اتصال واحد بس بالريسيفر، ويدّي البث لـ mpv من عنوان محلي (127.0.0.1)،
+/// ولما تدوس ● نفس البايتات (MPEG-TS زي ما هي من الريسيفر) بتتكتب في ملف .ts — من غير اتصال تاني ومن غير تحويل.
+/// chedit8: chedit7 كان بيستخدم HttpClient بتاع Dart وmpv مستني الهيدر — القناة مااشتغلتش خالص («Failed to open» بعد 15 ث).
+/// دلوقتي «ريلاي شفاف»: طلب mpv نفسه بيروح للريسيفر (Host بس اتغيّر)، والرد كله (بهيدره أو من غيره) بيرجع لـ mpv زي ما هو
+/// = نفس اللي mpv كان بيشوفه مباشر. ولو الريسيفر مبعتش حاجة خلال 6 ثواني → التشغيل يرجع مباشر لوحده.
+/// hd1: تحليل بث MPEG-TS (للسجل بس — مبيغيّرش البث): مكان الـ sync، حجم الباكت، PAT/PMT، أنواع التراكات،
+/// عدد الباكتات لكل PID، وهل البث متشفّر (transport_scrambling_control ≠ 0)، وهل فيه SPS للصورة.
+
+class MpvChEngine extends ChEngine {
+  static bool _libReady = false;
+  final String url;
+  mk.Player? _p;
+  mkv.VideoController? _vc;
+  final _subs = <StreamSubscription>[];
+  bool _init = false, _closed = false;
+  final _ready = Completer<void>();
+  bool startFailed = false; // المكتبة/المشغّل نفسه مقدرش يبدأ (مش مشكلة بث) → الصفحة ترجع للقديم
+  String? _err;
+  int _w = 0, _h = 0;
+  /// chedit7: وضع فك التشفير للمرة دي + لو «مباشر» فشل مرة يرجع تلقائي لحد ما التطبيق يتقفل
+  static bool directBroken = false;
+  late final String mode;
+  Timer? _diag;
+  int _stalls = 0, _lastDrops = 0, _lastServed = 0, _maxDrops = 0;
+  double _sumMbps = 0, _minCache = 1e9;
+  int _diagN = 0;
+  String _dec = '-';
+  final _sw = Stopwatch();
+  /// hd1: محاولة «فحص أعمق» — بنفرض mpegts ونزوّد حجم/مدة الفحص (لقنوات HD اللي mpv ملقاش صورتها في الفحص العادي)
+  final bool deep;
+
+  /// hd2: PIDs القناة من القايمة — بتتستخدم في الفحص الأعمق بس (تصليح الـ PMT في البروكسي)
+  final TsFixSpec? fix;
+
+  /// hd3: في المحاولة العادية: البروكسي بيتفرج على أول البث (من غير ما يمسكه) — لو الـ PMT مش موجود → نفتح تاني بالتصليح
+  final TsFixSpec? watch;
+
+  /// hd3: حالة تصليح الـ PMT في آخر اتصال: '-' • 'hold' • 'pass' • 'inject'
+  String get fixState => _px?.fixer?.state ?? '-';
+  String get fixReason => _px?.fixer?.reason ?? '';
+  MpvChEngine(this.url, {String? hwdec, this.deep = false, this.fix, this.watch}) {
+    final m = hwdec ?? stbHwdecMode();
+    mode = (m == 'hw' && directBroken) ? 'auto' : m;
+  }
+
+  @override
+  String get kind => 'mpv';
+  @override
+  bool get isInitialized => _init;
+  @override
+  bool get isPlaying => _p?.state.playing ?? false;
+  @override
+  bool get isBuffering => _p?.state.buffering ?? false;
+  @override
+  Size get size => Size(_w.toDouble(), _h.toDouble());
+  @override
+  double get aspectRatio => _w > 0 && _h > 0 ? _w / _h : 0;
+  @override
+  Duration get position => _p?.state.position ?? Duration.zero;
+  @override
+  bool get hasError => _init && _err != null;
+  @override
+  String? get errorDescription => _err;
+  @override
+  bool get audioTracksSupported => true;
+  /// chedit6: البث بيعدّي على بروكسي محلي (اتصال واحد بالريسيفر) — التسجيل = نفس البايتات في ملف
+  StreamTeeProxy? _px;
+  String? noRecWhy;
+  @override
+  bool get canRecord => _px != null && _px!.canRecord;
+  bool _directUsed = false;
+  DateTime? _ignoreErrUntil;
+  int get recBytes => _px?.recBytes ?? 0;
+
+  @override
+  Future<void> recSet(String path) async {
+    final px = _px;
+    if (px == null || !px.canRecord) throw UnsupportedError(noRecWhy ?? 'التسجيل مش متاح على القناة دي دلوقتي');
+    if (path.isEmpty) {
+      await px.recStop();
+    } else {
+      await px.recStart(path);
+    }
+  }
+
+  @override
+  Future<void> initialize(Duration timeout) async {
+    _ready.future.ignore(); // الخطأ بيوصل للي مستني — من غير «خطأ مش متعالج» لو اتقفل بدري
+    final mk.Player p;
+    try {
+      if (!_libReady) {
+        mk.MediaKit.ensureInitialized(); // بيحمّل libmpv مرة واحدة
+        _libReady = true;
+      }
+      final ram = MpvTune.ramMb();
+      p = mk.Player(configuration: mk.PlayerConfiguration(title: 'A2R Home', bufferSize: MpvTune.bufBytes(ram), logLevel: mk.MPVLogLevel.warn));
+      _p = p;
+      // chedit7: auto-safe كان بيجرب mediacodec المباشر ويفشل («surface NULL») → المعالج. دلوقتي mediacodec-copy (أو مباشر/معالج حسب الإعداد)
+      final vc = mkv.VideoController(p,
+          configuration: mkv.VideoControllerConfiguration(
+            hwdec: MpvTune.hwdecFor(mode),
+            vo: MpvTune.voFor(mode),
+            enableHardwareAcceleration: mode != 'sw',
+          ));
+      AppLog.add('PLAYER', 'mpv إعداد: فك التشفير ${kHwdecLabels[mode]} (hwdec=${MpvTune.hwdecFor(mode)}${MpvTune.voFor(mode) == null ? '' : ', vo=${MpvTune.voFor(mode)}'}) • الحجز ${MpvTune.bufBytes(ram) ~/ (1024 * 1024)} MB${ram == null ? '' : ' (رام ${ram} MB)'} • 8ث');
+      _vc = vc;
+      await vc.platform.future.timeout(const Duration(seconds: 10)); // لو خرج الصورة نفسه مقدرش يتعمل → نعرف هنا
+      final np = p.platform;
+      if (np is mk.NativePlayer) {
+        // نفس إعدادات مشغل G-MScreen (ijk): user_agent + reconnect + مهلة الشبكة
+        await np.setProperty('user-agent', kGmStreamUA);
+        await np.setProperty('network-timeout', '15');
+        await np.setProperty('stream-lavf-o', 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5');
+        if (deep) {
+          // hd1: الفحص العادي (5 MB / 5 ث) ملقاش الصورة → نفرض mpegts (بث الريسيفر TS دايمًا) ونفحص أكتر.
+          // ومهلة شبكة أطول علشان mpv مايقفلش ويفتح الرابط من الأول وسط الفحص
+          for (final e in MpvTune.deepProbeProps(isStbStream(url)).entries) {
+            try {
+              await np.setProperty(e.key, e.value);
+            } catch (err) {
+              AppLog.add('PLAYER', 'mpv مقبلش ${e.key}=${e.value}: $err');
+            }
+          }
+          AppLog.add('PLAYER', 'mpv: محاولة بفحص أعمق (${MpvTune.deepProbeProps(isStbStream(url)).entries.map((e) => '${e.key}=${e.value}').join(' ')})');
+        }
+        // «Failed to create file cache»: mpv بيحاول يعمل كاش على الديسك ومعندوش مكان → نقفله (الكاش في الرام كفاية)
+        // chedit7: حجز أكبر في الرام + بداية بعد ثانية ونص بث علشان قنوات HD ماتقطعش
+        for (final e in MpvTune.cacheProps(ram).entries) {
+          try {
+            await np.setProperty(e.key, e.value);
+          } catch (err) {
+            AppLog.add('PLAYER', 'mpv مقبلش ${e.key}=${e.value}: $err');
+          }
+        }
+      }
+    } catch (e) {
+      if (_closed) rethrow; // اتقفل وهو بيفتح (غيّرت القناة) — مش عطل في المشغّل
+      startFailed = true;
+      AppLog.add('PLAYER', 'mpv مقدرش يبدأ: $e');
+      rethrow;
+    }
+    final ready = _ready;
+    Timer? audioOnly;
+    void done() {
+      if (!ready.isCompleted) ready.complete();
+    }
+
+    _subs.add(p.stream.width.listen((v) {
+      _w = v ?? 0;
+      if (_w > 0 && _h > 0) done();
+      notifyListeners();
+    }));
+    _subs.add(p.stream.height.listen((v) {
+      _h = v ?? 0;
+      if (_w > 0 && _h > 0) done();
+      notifyListeners();
+    }));
+    _subs.add(p.stream.position.listen((v) {
+      // صوت شغال ولسه مفيش صورة: نستنى 6 ثواني كمان قبل ما نقول «من غير صورة»
+      if (v > Duration.zero && audioOnly == null && !ready.isCompleted) audioOnly = Timer(const Duration(seconds: 6), done);
+      notifyListeners();
+    }));
+    _subs.add(p.stream.playing.listen((_) => notifyListeners()));
+    _subs.add(p.stream.buffering.listen((b) {
+      if (b && _init && !_closed) {
+        _stalls++;
+        AppLog.add('PLAYER', 'وقف يستنى البث (الحجز خلص) • مرة $_stalls');
+      }
+      notifyListeners();
+    }));
+    // أخطاء mpv: أخطاء الشبكة/الفتح بتوقف (ونعيد زي القديم) • أخطاء فك فريم (vd/ad) بتتسجل بس — عادي تحصل في بث الريسيفر
+    void fatal(String e) {
+      // hd3: بث الريسيفر مباشر مش بيترجّع لورا — mpv بيقول «Cannot seek» وبيكمّل عادي → مش وقفة
+      if (mpvNonFatal(e)) {
+        AppLog.add('PLAYER', 'mpv (بث مباشر مش بيترجّع لورا — مش مشكلة، مكمّل): $e');
+        return;
+      }
+      final ig = _ignoreErrUntil;
+      if (e.contains('127.0.0.1') && _directUsed || (ig != null && DateTime.now().isBefore(ig))) {
+        AppLog.add('PLAYER', 'mpv (من البروكسي اللي اتقفل — مش مهم): $e');
+        return;
+      }
+      AppLog.add('PLAYER', 'mpv: $e');
+      if (!ready.isCompleted) {
+        ready.completeError(StateError('mpv: $e'));
+      } else if (_init && !_closed) {
+        _err = e;
+        notifyListeners();
+      }
+    }
+
+    _subs.add(p.stream.completed.listen((c) {
+      if (c && _init && !_closed) {
+        _err ??= 'البث خلص من الريسيفر';
+        notifyListeners();
+      }
+    }));
+    _subs.add(p.stream.log.listen((l) {
+      if (l.level != 'error' && l.level != 'fatal') return;
+      final t = l.text.trim();
+      if (l.prefix == 'file' || l.prefix == 'stream' || l.prefix == 'cplayer' || (l.prefix == 'ffmpeg' && t.startsWith('tcp:')) || l.level == 'fatal') {
+        fatal('${l.prefix}: $t');
+      } else {
+        AppLog.add('PLAYER', 'mpv ${l.prefix}: $t');
+      }
+    }));
+    var openUrl = url;
+    final fixNeeded = deep && isStbStream(url);
+    final (useProxy, whyPath) = RelayPolicy.decide(url, fixNeeded: fixNeeded);
+    if (url.startsWith('http://') && p.platform is mk.NativePlayer && stbRelayOn() && useProxy) {
+      try {
+        final px = await _newProxy();
+        openUrl = px.localUrl;
+        AppLog.add('PLAYER', 'mpv: البث بيعدّي على ${px.localUrl} (اتصال واحد بالريسيفر — علشان التسجيل) • السبب: $whyPath • مهلة أول بايت ${px.firstByteTimeout.inSeconds}ث');
+      } catch (e) {
+        _px = null;
+        noRecWhy = 'البروكسي المحلي مااشتغلش ($e) — القناة شغالة مباشر بس من غير تسجيل';
+        AppLog.add('PLAYER', 'mpv: $noRecWhy');
+      }
+    } else if (!url.startsWith('http://')) {
+      noRecWhy = 'التسجيل للبث اللي جاي من الريسيفر بس';
+    } else if (!stbRelayOn()) {
+      noRecWhy = 'التسجيل محتاج «تشغيل عن طريق التطبيق» مفتوح في إعدادات مشغّل القنوات';
+      if (deep) AppLog.add('PLAYER', 'mpv: تصليح الـ PMT محتاج «تشغيل عن طريق التطبيق» مفتوح — مش هيتعمل المرة دي');
+      AppLog.add('PLAYER', 'mpv: تشغيل مباشر من الريسيفر (الإعداد مقفول) — من غير تسجيل');
+    } else if (!useProxy) {
+      noRecWhy = 'التسجيل مش متاح على القناة دي دلوقتي';
+      AppLog.add('PLAYER', 'mpv: تشغيل مباشر من الريسيفر ($whyPath)');
+    }
+    if (_closed) {
+      await _px?.close();
+      _px = null;
+      throw StateError('اتقفل');
+    }
+    await p.open(mk.Media(openUrl, httpHeaders: const {'User-Agent': kGmStreamUA}), play: true);
+    try {
+      await ready.future.timeout(timeout, onTimeout: () => throw TimeoutException('مهلة'));
+    } catch (e) {
+      if (!_closed) await logTracks(when: 'mpv فشل');
+      rethrow;
+    } finally {
+      audioOnly?.cancel();
+    }
+    _err = null;
+    _init = true;
+    if (_px != null) RelayPolicy.noteOk(url);
+    final v = p.state.track.video;
+    AppLog.add('PLAYER', 'mpv شغال: صورة ${_w}x$_h${v.codec == null ? '' : ' • ${v.codec}'}${v.decoder == null ? '' : ' • ${v.decoder}'}');
+    await logTracks();
+    await _logDecoder(first: true);
+    _sw.start();
+    _lastServed = _px?.served ?? 0;
+    _diag = Timer.periodic(const Duration(seconds: 10), (_) => _tick());
+  }
+
+  int _pxRetries = 0;
+
+  /// pmtproxy: بروكسي جديد (أول مرة + إعادة المحاولة لقنوات التصليح)
+  Future<StreamTeeProxy> _newProxy() async {
+    final fixNeeded = deep && isStbStream(url);
+    final px = StreamTeeProxy(url,
+        headers: const {'User-Agent': kGmStreamUA},
+        log: (t) => AppLog.add('PLAYER', t),
+        firstByteTimeout: RelayPolicy.firstByteWait(fixNeeded: fixNeeded),
+        fix: fixNeeded ? (fix ?? const TsFixSpec()) : null,
+        watch: !deep && isStbStream(url) ? watch : null,
+        onNeedFix: (why) {
+          if (_closed || _w > 0 || _ready.isCompleted) return;
+          AppLog.add('PLAYER', 'proxy: الريسيفر مش باعت جدول القناة (PMT) والصورة موجودة — ${why}');
+          _ready.completeError(TsNeedFix(why));
+        });
+    if (fixNeeded && _pxRetries == 0) AppLog.add('PLAYER', 'mpv: تصليح الـ PMT جاهز لو الريسيفر باعته فاضي (من القايمة: ${fix ?? 'مفيش PIDs'})');
+    await px.start();
+    _px = px;
+    px.failed.then((why) => _onProxyFail(px, why)).ignore();
+    return px;
+  }
+
+  /// pmtproxy: البروكسي مجابش ولا بايت — قناة تصليح: نجرب البروكسي تاني (لحد مرتين)، غير كده مباشر للفتحة دي بس
+  Future<void> _onProxyFail(StreamTeeProxy px, String why) async {
+    if (_closed || _directUsed || _init || !identical(px, _px)) return;
+    final fixNeeded = deep && isStbStream(url);
+    if (fixNeeded && _pxRetries < RelayPolicy.fixRetries) {
+      _pxRetries++;
+      AppLog.add('PLAYER', 'mpv: البروكسي منفعش ($why) — القناة محتاجة تصليح الـ PMT فبجرب البروكسي تاني (محاولة $_pxRetries من ${RelayPolicy.fixRetries}) بدل المباشر');
+      _ignoreErrUntil = DateTime.now().add(const Duration(milliseconds: 2500));
+      _px = null;
+      try {
+        await px.close();
+      } catch (_) {}
+      if (_closed) return;
+      try {
+        final n = await _newProxy();
+        if (_closed) {
+          await n.close();
+          return;
+        }
+        await _p?.open(mk.Media(n.localUrl, httpHeaders: const {'User-Agent': kGmStreamUA}), play: true);
+      } catch (e) {
+        AppLog.add('PLAYER', 'mpv: إعادة البروكسي ✗ $e — بشغّل مباشر');
+        await _fallbackDirect(why, fixNeeded: true);
+      }
+      return;
+    }
+    await _fallbackDirect(why, fixNeeded: fixNeeded);
+  }
+
+  /// chedit8: البروكسي مجابش بث → نقفله ونشغّل الرابط المباشر بتاع الريسيفر (من غير تسجيل).
+  /// pmtproxy: للفتحة دي بس + القناة دي كام دقيقة (مش الجلسة كلها)
+  Future<void> _fallbackDirect(String why, {bool fixNeeded = false}) async {
+    if (_closed || _directUsed || _init) return;
+    _directUsed = true;
+    if (!fixNeeded) RelayPolicy.noteFail(url);
+    AppLog.add('PLAYER', fixNeeded
+        ? 'mpv: البروكسي منفعش ($why) بعد ${RelayPolicy.fixRetries} محاولات تانية — بشغّل مباشر (من غير تصليح الـ PMT، غالباً من غير صورة). الفتحة الجاية هتجرب البروكسي تاني'
+        : 'mpv: التشغيل عن طريق التطبيق منفعش ($why) — بشغّل القناة دي مباشر من الريسيفر (من غير تسجيل) ${RelayPolicy.directFor.inMinutes} دقايق؛ باقي القنوات بتجرب التطبيق عادي');
+    _ignoreErrUntil = DateTime.now().add(const Duration(milliseconds: 2500));
+    final px = _px;
+    _px = null;
+    noRecWhy = 'التسجيل مش متاح على القناة دي دلوقتي';
+    try {
+      await px?.close();
+    } catch (_) {}
+    if (_closed) return;
+    try {
+      await _p?.open(mk.Media(url, httpHeaders: const {'User-Agent': kGmStreamUA}), play: true);
+    } catch (e) {
+      AppLog.add('PLAYER', 'mpv: التشغيل المباشر ✗ $e');
+    }
+  }
+
+  /// hd1: تراكات mpv من track-list: «تراك الصورة: h264 1920x1080» أو «مفيش تراك صورة»
+  Future<void> logTracks({String when = ''}) async {
+    try {
+      final n = int.tryParse(await _prop('track-list/count')) ?? 0;
+      final vids = <String>[], auds = <String>[];
+      for (var i = 0; i < n && i < 16; i++) {
+        final t = await _prop('track-list/$i/type');
+        final codec = await _prop('track-list/$i/codec');
+        if (t == 'video') {
+          final w = await _prop('track-list/$i/demux-w'), h = await _prop('track-list/$i/demux-h');
+          vids.add('${codec.isEmpty ? '?' : codec} ${w.isEmpty ? '?' : w}x${h.isEmpty ? '?' : h}');
+        } else if (t == 'audio') {
+          auds.add(codec.isEmpty ? '?' : codec);
+        }
+      }
+      final ff = await _prop('file-format');
+      AppLog.add('PLAYER', '${when.isEmpty ? '' : '$when: '}${vids.isEmpty ? 'مفيش تراك صورة' : 'تراك الصورة: ${vids.join('، ')}'} • تراكات الصوت: ${auds.isEmpty ? '-' : auds.join('، ')}${ff.isEmpty ? '' : ' • النوع: $ff'}');
+      final ts = _px?.tsInfo;
+      if (vids.isEmpty && ts != null && ts.videoPid >= 0) {
+        AppLog.add('PLAYER', 'الـ PMT فيه صورة (${tsStreamName(ts.streams.firstWhere((s) => s.pid == ts.videoPid).type)} PID ${ts.videoPid}) بس mpv ملقاهاش${ts.isScrambled ? ' — البث متشفّر' : (ts.pidCount[ts.videoPid] ?? 0) == 0 ? ' — الريسيفر مش باعت باكتات الصورة' : ''}');
+      }
+    } catch (e) {
+      AppLog.add('PLAYER', 'track-list ✗ $e');
+    }
+  }
+
+  Future<String> _prop(String k) async {
+    final np = _p?.platform;
+    if (np is! mk.NativePlayer) return '';
+    try {
+      return await np.getProperty(k, waitForInitialization: false);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  Future<void> _logDecoder({bool first = false}) async {
+    final cur = await _prop('hwdec-current');
+    final d = MpvTune.decLabel(cur);
+    if (d == _dec) return;
+    final was = _dec;
+    _dec = d;
+    if (first) {
+      AppLog.add('PLAYER', 'فك التشفير: $d${mode != 'sw' && d == 'المعالج' ? ' — الكارت منفعش مع القناة دي/الموبايل ده' : ''}');
+    } else {
+      AppLog.add('PLAYER', 'فك التشفير اتغير: $was → $d');
+    }
+  }
+
+  Future<void> _tick() async {
+    if (_closed || !_init) return;
+    await _logDecoder();
+    final drops = int.tryParse(await _prop('frame-drop-count')) ?? 0;
+    final dDrops = int.tryParse(await _prop('decoder-frame-drop-count')) ?? 0;
+    final cache = double.tryParse(await _prop('demuxer-cache-duration')) ?? 0;
+    final served = _px?.served ?? 0;
+    final mbps = served > _lastServed ? (served - _lastServed) * 8 / 10 / 1e6 : 0.0;
+    _lastServed = served;
+    final tot = drops + dDrops;
+    final nd = tot - _lastDrops;
+    _lastDrops = tot;
+    _maxDrops = tot;
+    _diagN++;
+    if (mbps > 0) _sumMbps += mbps;
+    if (cache < _minCache) _minCache = cache;
+    if (_closed) return;
+    AppLog.add('PLAYER', MpvTune.statLine(dec: _dec, drops: drops, dDrops: dDrops, newDrops: nd, cacheSec: cache, mbps: mbps, stalls: _stalls));
+  }
+
+  @override
+  Future<void> setVolume(double v) async => _p?.setVolume((v * 100).clamp(0, 100).toDouble());
+  @override
+  bool get canSpeed => true;
+  @override
+  Future<void> setSpeed(double s) async => _p?.setRate(s);
+  @override
+  Future<void> play() async => _p?.play();
+  @override
+  Future<void> pause() async => _p?.pause();
+  @override
+  Future<List<ChAudio>> audioTracks() async {
+    final p = _p;
+    if (p == null) return const [];
+    final sel = p.state.track.audio.id;
+    return [
+      for (final t in p.state.tracks.audio)
+        if (t.id != 'auto' && t.id != 'no') ChAudio(t.id, label: t.title, language: t.language, codec: t.codec, channels: t.channelscount ?? t.audiochannels, selected: t.id == sel),
+    ];
+  }
+
+  @override
+  Future<void> selectAudio(String id) async {
+    final p = _p;
+    if (p == null) return;
+    for (final t in p.state.tracks.audio) {
+      if (t.id == id) await p.setAudioTrack(t);
+    }
+  }
+
+  @override
+  Widget view() {
+    final vc = _vc;
+    if (vc == null) return const SizedBox.shrink();
+    // fill: الصفحة نفسها بتظبط الشكل (ملائم/ملء/16:9/4:3) زي المشغل القديم
+    return mkv.Video(
+      controller: vc,
+      controls: mkv.NoVideoControls,
+      fit: BoxFit.fill,
+      fill: Colors.black,
+      pauseUponEnteringBackgroundMode: false, // صورة جوه صورة تفضل شغالة
+      resumeUponEnteringForegroundMode: false,
+    );
+  }
+
+  @override
+  Future<void> close() async {
+    if (_closed) return;
+    _diag?.cancel();
+    if (_init && _sw.isRunning) {
+      final secs = _sw.elapsed.inSeconds;
+      AppLog.add('PLAYER', 'ملخص التشغيل: ${secs ~/ 60}د ${secs % 60}ث • فك=$_dec • فريمات وقعت $_maxDrops • وقفات $_stalls${_diagN > 0 ? ' • متوسط البث ${(_sumMbps / _diagN).toStringAsFixed(1)} Mbps • أقل حجز ${_minCache.toStringAsFixed(1)}ث' : ''}');
+    }
+    _closed = true;
+    if (!_ready.isCompleted) _ready.completeError(StateError('اتقفل'));
+    for (final s in _subs) {
+      await s.cancel();
+    }
+    _subs.clear();
+    final p = _p;
+    _p = null;
+    _vc = null;
+    await p?.dispose();
+    final px = _px;
+    _px = null;
+    await px?.close();
+  }
+}
+
+class StbPlayerPage extends StatefulWidget {
+  final GmClient gm;
+  final List<StbChannel> list;
+  final int index;
+  final bool demo; // للصور التوضيحية بس: من غير اتصال
+  const StbPlayerPage({super.key, required this.gm, required this.list, required this.index, this.demo = false});
+  @override
+  State<StbPlayerPage> createState() => _StbPlayerPageState();
+}
+
+class _StbPlayerPageState extends State<StbPlayerPage> {
+  ChEngine? vc;
+  ChEngine? _pending; // المشغّل اللي لسه بيفتح (علشان لو غيّرت القناة بسرعة نقفله وميفضلش صوته شغال)
+  String engine = stbEngineKind(); // 'mpv' الجديد • 'exo' القديم
+  late int idx = widget.index;
+  String? err, url;
+  String detail = ''; // v7: تفاصيل الخطأ الحقيقية (الرابط + رسالة المشغل)
+  bool loading = true, overlay = true, full = false, noPicture = false, rotLock = false, listOpen = false;
+  double vol = _spGetH(() => Store.p.getDouble('player_vol')) ?? 1, bright = -1;
+  bool _dimOnly = false;
+  int retries = 0, _gen = 0, aspect = _spGetH(() => Store.p.getInt('player_aspect')) ?? 0, zoom = 0;
+  Timer? _hide, _watch, _hud;
+  String hud = '';
+  Duration _lastPos = Duration.zero;
+  int _sameMs = 0, _goodMs = 0;
+  String listTab = 'all', listQ = '';
+  double? _dragStartX;
+  double _dragAcc = 0;
+
+  StbChannel get ch => widget.list[idx];
+
+  // ---------- v-ch5: تسجيل القناة اللي شغالة ----------
+  String? _recPath, _recName;
+  ChEngine? _recEng;
+  DateTime? _recAt;
+  int _recBytes = 0, _recTicks = 0;
+  Timer? _recTimer;
+  ScaffoldMessengerState? _msgr;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _msgr = ScaffoldMessenger.maybeOf(context);
+  }
+
+  static Future<Directory> _recDir() async {
+    final d = Directory('${(await getApplicationSupportDirectory()).path}/rec');
+    await d.create(recursive: true);
+    return d;
+  }
+
+  /// تسجيلات فضلت في فولدر التطبيق (التطبيق اتقفل فجأة وهو بيسجل) → نحفظها في Download/A2R
+  static Future<void> _salvage(Directory d, String skip, ScaffoldMessengerState? m) async {
+    try {
+      for (final f in d.listSync().whereType<File>()) {
+        if (f.path == skip || !f.path.endsWith('.ts')) continue;
+        AppLog.add('PLAYER', 'تسجيل قديم فضل في فولدر التطبيق: ${f.uri.pathSegments.last} — بحفظه');
+        await _recSave(f.path, f.uri.pathSegments.last, m, why: 'تسجيل قديم مكانش اتحفظ');
+      }
+    } catch (e) {
+      AppLog.add('PLAYER', 'تسجيلات قديمة ✗ $e');
+    }
+  }
+
+  static Future<void> _recSave(String path, String name, ScaffoldMessengerState? m, {String why = ''}) async {
+    void say(String t, {String? uri, String? mime}) {
+      if (m == null || !m.mounted) return;
+      m.hideCurrentSnackBar();
+      m.showSnackBar(SnackBar(
+        content: Text(t),
+        duration: const Duration(seconds: 8),
+        action: uri == null || uri.isEmpty ? null : SnackBarAction(label: 'افتحه', onPressed: () => Native4.openUri(uri, mime ?? 'video/*')),
+      ));
+    }
+
+    final f = File(path);
+    try {
+      final len = f.existsSync() ? f.lengthSync() : 0;
+      if (len == 0) {
+        AppLog.add('PLAYER', 'تسجيل: الملف فاضي (0 بايت) — مااتحفظش${why.isEmpty ? '' : ' ($why)'}');
+        if (f.existsSync()) await f.delete();
+        say('التسجيل طلع فاضي — مااتحفظش. ابعتلي السجل');
+        return;
+      }
+      final r = await Native4.saveDownload(path, name);
+      AppLog.add('PLAYER', 'تسجيل: اتحفظ $name ${fmtBytes(len)} → ${r == null ? '✗ مقدرتش أحفظ' : r.path.isEmpty ? 'Download/A2R' : r.path}${why.isEmpty ? '' : ' ($why)'}');
+      if (r == null) {
+        say('مقدرتش أحفظ التسجيل في Download/A2R — هحاول تاني أول ما تسجّل تاني');
+        return;
+      }
+      await f.delete();
+      final mime = r.mime.startsWith('video') ? r.mime : 'video/*';
+      say('اتحفظ: Download/A2R/$name (${fmtBytes(len)})${why.isEmpty ? '' : ' • $why'}', uri: r.uri, mime: mime);
+      if (r.uri.isNotEmpty) unawaited(Native4.notifyFile('تسجيل اتحفظ', '$name • ${fmtBytes(len)} — دوس علشان تفتحه', r.uri, mime).catchError((_) {}));
+    } catch (e) {
+      AppLog.add('PLAYER', 'تسجيل: حفظ ✗ $e');
+      say('خطأ في حفظ التسجيل: $e');
+    }
+  }
+
+  Future<void> _recToggle() async => _recPath == null ? _recStart() : _recStop();
+
+  Future<void> _recStart() async {
+    final c = vc;
+    if (c == null || loading || err != null) return toast(context, 'استنى القناة تشتغل الأول وبعدين سجّل');
+    if (!c.canRecord) return toast(context, c is MpvChEngine && c.noRecWhy != null ? 'مقدرش أسجل: ${c.noRecWhy}' : 'التسجيل شغال على «المشغّل الجديد» بس — غيّره من ⋮ وجرّب تاني');
+    final dir = await _recDir();
+    final free = await chFreeMb(dir.path);
+    if (!mounted) return;
+    AppLog.add('PLAYER', 'تسجيل: المساحة الفاضية ${free == null ? 'مش معروفة' : '$free MB'}');
+    if (free != null && free < 1500) {
+      if (!await confirm(context, 'المساحة الفاضية على الموبايل حوالي $free ميجا بس. التسجيل بياخد تقريباً ١–٣ جيجا في الساعة (حسب القناة)، ولما يخلص بيتنسخ لـ Download/A2R (يعني محتاج قده مرة كمان لحظة الحفظ). تكمل؟')) return;
+      if (!mounted) return;
+    }
+    final name = chRecName(ch.name, DateTime.now());
+    final path = '${dir.path}/$name';
+    try {
+      await c.recSet(path);
+    } catch (e) {
+      AppLog.add('PLAYER', 'تسجيل: مقدرتش أبدأ $e');
+      if (mounted) toast(context, 'مقدرتش أبدأ التسجيل: $e');
+      return;
+    }
+    AppLog.add('PLAYER', 'تسجيل: بدأ ${ch.name} → $name (نفس بايتات البث من البروكسي المحلي، من غير اتصال تاني ومن غير تحويل)');
+    unawaited(_salvage(dir, path, _msgr));
+    setState(() {
+      _recPath = path;
+      _recName = name;
+      _recEng = c;
+      _recAt = DateTime.now();
+      _recBytes = 0;
+      _recTicks = 0;
+    });
+    _recTimer?.cancel();
+    _recTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
+      final p = _recPath;
+      if (p == null || !mounted) return;
+      try {
+        final f = File(p);
+        _recBytes = f.existsSync() ? f.lengthSync() : 0;
+      } catch (_) {}
+      _recTicks++;
+      if (_recTicks == 12 && _recBytes == 0) {
+        AppLog.add('PLAYER', 'تسجيل: 12 ثانية ومفيش ولا بايت اتكتب');
+        toast(context, 'التسجيل مش بيكتب حاجة لسه — لو فضل كده وقّفه وابعتلي السجل');
+      }
+      if (_recTicks % 30 == 0) {
+        final fr = await chFreeMb(p.substring(0, p.lastIndexOf('/')));
+        if (fr != null && fr < 400 && _recPath == p) {
+          AppLog.add('PLAYER', 'تسجيل: المساحة قربت تخلص ($fr MB) — وقفته');
+          await _recStop(why: 'وقف لوحده: المساحة قربت تخلص');
+          return;
+        }
+      }
+      if (mounted) setState(() {});
+    });
+    _poke();
+  }
+
+  Future<void> _recStop({String why = ''}) async {
+    final p = _recPath, n = _recName, e = _recEng;
+    if (p == null || n == null) return;
+    _recTimer?.cancel();
+    _recTimer = null;
+    if (mounted) {
+      setState(() {
+        _recPath = null;
+        _recName = null;
+        _recEng = null;
+      });
+    } else {
+      _recPath = null;
+    }
+    try {
+      await e?.recSet('');
+    } catch (x) {
+      AppLog.add('PLAYER', 'تسجيل: وقف ✗ $x');
+    }
+    AppLog.add('PLAYER', 'تسجيل: وقف ${why.isEmpty ? 'بإيدك' : why} • ${_recAt == null ? '' : DateTime.now().difference(_recAt!).inSeconds}s');
+    await Future.delayed(const Duration(milliseconds: 400)); // mpv يقفل الملف
+    await _recSave(p, n, _msgr, why: why);
+  }
+
+  String get _recLabel {
+    final s = _recAt == null ? 0 : DateTime.now().difference(_recAt!).inSeconds;
+    final t = '${(s ~/ 60).toString().padLeft(2, '0')}:${(s % 60).toString().padLeft(2, '0')}';
+    return '$t • ${(_recBytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  Widget _recPill() => Material(
+        color: const Color(0xFFD32F2F),
+        borderRadius: BorderRadius.circular(14),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(14),
+          onTap: () => _recStop(),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+            child: Directionality(
+              textDirection: TextDirection.ltr,
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                const Icon(Icons.fiber_manual_record_rounded, color: Colors.white, size: 14),
+                const SizedBox(width: 4),
+                Text(_recLabel, style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700)),
+                const SizedBox(width: 4),
+                const Icon(Icons.stop_rounded, color: Colors.white, size: 16),
+              ]),
+            ),
+          ),
+        ),
+      );
+
+  @override
+  void initState() {
+    super.initState();
+    if (!widget.demo) GmClient.playerOpen++;
+    kPip.addListener(_onPip);
+    _watch = Timer.periodic(const Duration(seconds: 2), (_) => _watchdog());
+    if (widget.demo) {
+      loading = false;
+    } else {
+      _open();
+    }
+  }
+
+  @override
+  void dispose() {
+    if (!widget.demo) GmClient.playerOpen--;
+    _gone = true;
+    final ex = _ext;
+    _ext = null;
+    _extOp++;
+    if (ex != null) {
+      AppLog.add('PLAYER', 'صوت خارجي: ${ex.a.name} وقف (المشغّل اتقفل)');
+      unawaited(ex.close());
+    }
+    kPip.removeListener(_onPip);
+    _hide?.cancel();
+    _watch?.cancel();
+    _hud?.cancel();
+    final c = vc;
+    vc = null;
+    c?.removeListener(_onTick);
+    if (_recPath != null) {
+      // v-ch5: المشغّل اتقفل وهو بيسجل → نوقف التسجيل الأول (الملف يتقفل صح)، وبعدين نقفل المشغّل ونحفظ
+      final p = _recPath!, n = _recName ?? 'تسجيل.ts', e = _recEng, m = _msgr;
+      _recTimer?.cancel();
+      _recPath = null;
+      unawaited(() async {
+        try {
+          await e?.recSet('');
+        } catch (_) {}
+        AppLog.add('PLAYER', 'تسجيل: وقف لوحده (المشغّل اتقفل)');
+        await Future.delayed(const Duration(milliseconds: 400));
+        try {
+          await c?.close();
+        } catch (_) {}
+        await _recSave(p, n, m, why: 'المشغّل اتقفل');
+      }());
+    } else {
+      c?.close();
+    }
+    _pending?.close();
+    if (!widget.demo) widget.gm.stopStream().catchError((_) {});
+    if (bright >= 0) PlayerNative.brightness(-1);
+    if (full || rotLock) {
+      SystemChrome.setPreferredOrientations(const []);
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
+    super.dispose();
+  }
+
+  void _onPip() {
+    if (mounted) setState(() => overlay = !kPip.value);
+  }
+
+  void _poke() {
+    _hide?.cancel();
+    if (!overlay) setState(() => overlay = true);
+    _hide = Timer(const Duration(seconds: 4), () {
+      if (mounted && vc?.isPlaying == true && !listOpen) setState(() => overlay = false);
+    });
+  }
+
+  void _showHud(String t) {
+    _hud?.cancel();
+    setState(() => hud = t);
+    _hud = Timer(const Duration(milliseconds: 900), () {
+      if (mounted) setState(() => hud = '');
+    });
+  }
+
+  int _audN = 0; // chedit9: عدد تراكات الصوت في القناة اللي شغالة (زرار الصوت بيظهر لو 2 أو أكتر)
+
+  // ---------- extaudio: صوت خارجي من النت فوق صورة الريسيفر ----------
+  ExtAudioPlayer? _ext;
+  int _extCount = ExtAudioStore.load().length;
+  double _extDelay = 0, _extBehind = 0, _vidBehind = 0; // التأخير المطلوب + قد إيه كل واحد متأخر فعلاً
+  int _extOp = 0;
+  bool _extRunning = false, _gone = false;
+
+  /// الصوت: لو في صوت خارجي → صوت القناة مكتوم والسلايدر بيتحكم في الخارجي
+  void _setVol(double v) {
+    final e = _ext;
+    if (e != null) {
+      e.setVolume(v);
+      vc?.setVolume(0);
+    } else {
+      vc?.setVolume(v);
+    }
+  }
+
+  Future<void> _extStart(ExtAudio a, {required double delay}) async {
+    await _extStop(log: false);
+    if (!mounted) return;
+    final p = ExtAudioPlayer(a);
+    p.onError = (m) {
+      if (mounted && identical(_ext, p)) _showHud('الصوت الخارجي وقف — شوف الرابط');
+    };
+    _ext = p;
+    _extBehind = 0;
+    _extDelay = extDelayClamp(delay);
+    await vc?.setVolume(0);
+    try {
+      await p.start(vol);
+    } catch (e) {
+      AppLog.add('PLAYER', 'صوت خارجي: ${a.name} ✗ مقدرش يبدأ: ${'$e'.replaceAll(a.url, extAudioSafe(a.url))}');
+      if (identical(_ext, p)) await _extStop(log: false);
+      if (mounted) toast(context, 'الصوت الخارجي مااشتغلش — صوت القناة رجع');
+      return;
+    }
+    if (!identical(_ext, p) || !mounted) return;
+    AppLog.add('PLAYER', 'صوت خارجي: ${a.name} شغال (${extAudioSafe(a.url)}) على ${ch.name} • ${extDelayLabel(_extDelay)}');
+    _showHud('صوت خارجي: ${a.name}');
+    setState(() {});
+    unawaited(_extApplyDelay(_extDelay));
+  }
+
+  Future<void> _extStop({bool log = true, String why = ''}) async {
+    final e = _ext;
+    if (e == null) return;
+    _ext = null;
+    _extOp++;
+    _extBehind = 0;
+    if (log) AppLog.add('PLAYER', 'صوت خارجي: ${e.a.name} وقف${why.isEmpty ? '' : ' ($why)'}');
+    await e.close();
+    if (!_gone) await vc?.setVolume(vol);
+    if (mounted) setState(() {});
+  }
+
+  /// التأخير: وقفة قصيرة للي لازم يتأخر (البث بيتخزن وهو واقف) أو تشغيل أسرع ×2 للي لازم يلحق — خطوة خطوة،
+  /// ولو غيّرت التأخير وسط خطوة: الخطوة بتقف وبنحسب من جديد من اللي اتعمل فعلاً
+  Future<void> _extApplyDelay(double target) async {
+    _extDelay = extDelayClamp(target);
+    if (_extRunning) {
+      _extOp++;
+      return;
+    }
+    _extRunning = true;
+    try {
+      for (var guard = 0; guard < 30; guard++) {
+        if (_ext == null || _gone) break;
+        final op = _extOp;
+        final steps = extDelayPlan(extBehind: _extBehind, vidBehind: _vidBehind, target: _extDelay);
+        if (steps.isEmpty) break;
+        final st = steps.first;
+        final got = await _extDoStep(st, () => op != _extOp || _gone || _ext == null);
+        final sign = st.kind == 'pause' ? 1 : -1;
+        if (st.who == 'ext') {
+          _extBehind = max(0, _extBehind + sign * got);
+        } else {
+          _vidBehind = max(0, _vidBehind + sign * got);
+        }
+        if (got <= 0 && op == _extOp) break; // مقدرش يعمل الخطوة دي
+      }
+      if (_ext != null && !_gone) AppLog.add('PLAYER', 'صوت خارجي: التأخير ${extDelayLabel(_extDelay)} (الصوت متأخر ${_extBehind.toStringAsFixed(1)} ث • الصورة ${_vidBehind.toStringAsFixed(1)} ث)');
+    } finally {
+      _extRunning = false;
+    }
+  }
+
+  /// بترجع قد إيه اتعمل فعلاً (ثواني)
+  Future<double> _extDoStep(ExtDelayStep st, bool Function() cancelled) async {
+    final ext = _ext, v = vc;
+    if (st.who == 'ext') {
+      if (ext == null) return 0;
+      if (!await ext.waitStarted()) return 0;
+      if (cancelled() || !identical(_ext, ext)) return 0;
+    } else {
+      if (v == null) return 0;
+      if (st.kind == 'fast' && !v.canSpeed) return 0;
+    }
+    final sw = Stopwatch()..start();
+    try {
+      if (st.who == 'ext') {
+        st.kind == 'pause' ? await ext!.pause() : await ext!.setSpeed(2);
+      } else {
+        st.kind == 'pause' ? await v!.pause() : await v!.setSpeed(2);
+      }
+      while (sw.elapsedMilliseconds < st.sec * 1000 && !cancelled()) {
+        await Future.delayed(const Duration(milliseconds: 100));
+      }
+    } finally {
+      try {
+        if (st.who == 'ext') {
+          st.kind == 'pause' ? await ext!.play() : await ext!.setSpeed(1);
+        } else if (identical(vc, v)) {
+          st.kind == 'pause' ? await v!.play() : await v!.setSpeed(1);
+        }
+      } catch (_) {}
+    }
+    return min(st.sec, sw.elapsedMilliseconds / 1000.0);
+  }
+
+  Future<void> _extNudge(double d) async {
+    final t = extDelayClamp(_extDelay + d);
+    if (t == _extDelay) {
+      toast(context, d > 0 ? 'ده أقصى تأخير للصوت (${kExtDelayMax.toStringAsFixed(0)} ث)' : 'ده أقصى تأخير للصورة (${(-kExtDelayMin).toStringAsFixed(0)} ث)');
+      return;
+    }
+    if (t < 0 && vc?.canSpeed != true) {
+      toast(context, 'تأخير الصورة محتاج المشغّل الجديد');
+      return;
+    }
+    await ExtAudioStore.chSet(ch.id, _ext?.a.url ?? '', t);
+    _showHud(extDelayLabel(t));
+    unawaited(_extApplyDelay(t));
+  }
+
+  /// بعد ما القناة تفتح: الصوت الخارجي شغال (نفس القناة اتفتحت تاني) → التأخير من جديد للصورة الجديدة؛
+  /// غير كده: الصوت المحفوظ للقناة دي لو لسه في القايمة
+  Future<void> _extAfterOpen() async {
+    if (_ext != null) {
+      unawaited(_extApplyDelay(_extDelay));
+      return;
+    }
+    final m = ExtAudioStore.chOf(ch.id);
+    _extDelay = m?.delay ?? 0;
+    if (m == null || m.url.isEmpty) return;
+    final l = ExtAudioStore.load();
+    final i = l.indexWhere((x) => x.url == m.url);
+    if (i < 0) return;
+    AppLog.add('PLAYER', 'صوت خارجي: ${l[i].name} محفوظ للقناة ${ch.name} — بشغّله');
+    await _extStart(l[i], delay: m.delay);
+  }
+
+  Future<void> _extManage() async {
+    await Navigator.push(context, MaterialPageRoute(builder: (_) => const ExtAudioPage()));
+    if (!mounted) return;
+    final l = ExtAudioStore.load();
+    _extCount = l.length;
+    final e = _ext;
+    if (e != null) {
+      final i = l.indexWhere((x) => x.url == e.a.url);
+      if (i < 0) {
+        await _extStop(why: 'اتمسح من القايمة');
+      } else if (l[i].name != e.a.name) {
+        await _extStart(l[i], delay: _extDelay);
+      }
+    }
+    if (mounted) setState(() {});
+  }
+
+  /// chedit9: أول ما القناة تشتغل: نسجّل التراكات في السجل (علشان نعرف الريسيفر بيبعت كل الأصوات ولا لأ)،
+  /// ونختار التراك اللي اخترته قبل كده للقناة دي (أو لغتك المفضلة). اختيار التراك ده على الموبايل بس — مفيش أمر معروف للريسيفر نفسه
+  Future<void> _audioOnOpen(int gen, ChEngine nc) async {
+    if (!nc.audioTracksSupported) {
+      AppLog.add('PLAYER', 'الصوت: المشغّل ده مبيعرضش تراكات الصوت');
+      return;
+    }
+    var t = <ChAudio>[];
+    for (var k = 0; k < 8; k++) {
+      // mpv بيعرف التراكات بعد ما البث يبدأ بشوية
+      if (gen != _gen || !mounted || !identical(vc, nc)) return;
+      try {
+        t = await nc.audioTracks();
+      } catch (_) {}
+      if (t.length >= 2 || (t.isNotEmpty && k >= 3)) break;
+      await Future.delayed(const Duration(milliseconds: 500));
+    }
+    if (gen != _gen || !mounted || !identical(vc, nc)) return;
+    setState(() => _audN = t.length);
+    AppLog.add('PLAYER', chAudioLogLine(t));
+    final pref = ChAudioPref.of(ch.id);
+    final pick = chAudioPick(t, pref, favLang: ChAudioPref.favLang);
+    if (pick == null) return;
+    final tr = t.firstWhere((x) => x.id == pick);
+    if (tr.selected) {
+      AppLog.add('PLAYER', 'الصوت: ${chAudioName(tr, t.indexOf(tr))} مختار أصلاً');
+      return;
+    }
+    try {
+      await nc.selectAudio(pick);
+      AppLog.add('PLAYER', 'الصوت: اخترت لوحدي ${chAudioName(tr, t.indexOf(tr))} (${pref != null ? 'اللي اخترته للقناة دي قبل كده' : 'لغتك المفضلة'})');
+      if (mounted) _showHud('الصوت: ${chAudioName(tr, t.indexOf(tr))}');
+    } catch (e) {
+      AppLog.add('PLAYER', 'الصوت: مقدرتش أختار التراك المحفوظ ✗ $e');
+    }
+  }
+
+  /// hd1: المحاولة الجاية بفحص أعمق (mpegts + فحص أكبر) — مرة واحدة لكل قناة
+  bool _deepNext = false, _deepTried = false;
+
+  /// hd3: الافتح الجاي بتصليح الـ PMT على طول (المحاولة العادية اكتشفت إن الـ PMT مش موجود)
+  bool _fixNext = false;
+
+  Future<void> _open({bool retry = false, int attempt = 0}) async {
+    final gen = ++_gen;
+    _audN = 0;
+    _vidBehind = 0; // extaudio: صورة جديدة = من غير تأخير
+    if (!retry) await _extStop(why: 'القناة اتغيرت');
+    if (!retry) {
+      retries = 0;
+      _deepNext = false;
+      _deepTried = false;
+      _fixNext = false;
+    }
+    _sameMs = 0;
+    _goodMs = 0;
+    ChEngine? c; // v7: برّه الـ try علشان نقفله لو المهلة خلصت
+    setState(() {
+      loading = true;
+      err = null;
+      detail = '';
+      noPicture = false;
+    });
+    _spGetH(() => Store.p.setString('stb_last_play', jsonEncode({'id': ch.id, 'n': ch.name, 'r': ch.radio})));
+    if (_recPath != null) await _recStop(why: retry ? 'البث اتقطع واتفتح تاني' : 'القناة اتغيرت');
+    final old = vc;
+    vc = null;
+    old?.removeListener(_onTick);
+    await old?.close();
+    final pend = _pending;
+    _pending = null;
+    await pend?.close();
+    try {
+      // hd1: وقت تغيير القناة وطلب الرابط: قراية القايمة في الخلفية بتستنى (طلب واحد للريسيفر في المرة)
+      GmClient.playerOps++;
+      final String? u;
+      try {
+        if (!await _tuneReceiverFirst(gen)) return;
+        u = await widget.gm.streamUrl(ch);
+      } finally {
+        GmClient.playerOps--;
+      }
+      if (gen != _gen || !mounted) return;
+      if (u == null) throw StateError('الريسيفر مرجّعش رابط بث للقناة دي');
+      url = u;
+      AppLog.add('PLAYER', 'فتح ${ch.name} → ${u.split('?').first} • المشغّل: ${engine == 'mpv' ? 'الجديد' : 'القديم'}');
+      // hd3: قناة اتسجّل إنها محتاجة تصليح الـ PMT (أو المحاولة العادية لسه مكتشفة ده) → بالتصليح من أول مرة،
+      // وأي فتح تاني بعد وقفة بيفضل بالتصليح
+      final memo = StbPmtFixMemo.has(ch.id);
+      final fixOn = engine == 'mpv' && !ch.radio && (_fixNext || memo);
+      if (fixOn && memo && !_fixNext && !retry) AppLog.add('PLAYER', '${ch.name}: محتاجة تصليح الـ PMT (اتسجّل قبل كده) — بفتحها بالتصليح على طول');
+      final deep = (_deepNext || fixOn) && engine == 'mpv';
+      if (deep) _deepTried = true;
+      _deepNext = false;
+      final spec = TsFixSpec.fromRaw(ch.raw);
+      final nc = ChEngine.create(engine, u, deep: deep, fix: deep ? spec : null, watch: !deep && !ch.radio ? spec : null);
+      c = nc;
+      _pending = nc;
+      // v7: مهلة 40 ثانية (القمر ممكن ياخد وقت يظبط القناة) + محاولة تانية أوتوماتيك لو خلصت
+      await nc.initialize(const Duration(seconds: 40));
+      if (identical(_pending, nc)) _pending = null;
+      if (gen != _gen || !mounted) {
+        await nc.close();
+        return;
+      }
+      await nc.setVolume(_ext != null ? 0 : vol); // extaudio: الصوت الخارجي شغال → صوت القناة مكتوم
+      await nc.play();
+      nc.addListener(_onTick);
+      setState(() {
+        vc = nc;
+        loading = false;
+        noPicture = nc.size.width == 0;
+      });
+      if (noPicture) AppLog.add('PLAYER', 'صوت من غير صورة (size=0) — المشغّل ${engine == 'mpv' ? 'الجديد' : 'القديم'}');
+      if (nc is MpvChEngine && nc.deep) {
+        final m = pmtMemoAction(state: nc.fixState, reason: nc.fixReason, picture: !noPicture, remembered: StbPmtFixMemo.has(ch.id));
+        if (m == 'add') {
+          StbPmtFixMemo.set(ch.id, true);
+          AppLog.add('PLAYER', 'اتسجّل: ${ch.name} محتاجة تصليح الـ PMT — هتتفتح بيه من أول مرة بعد كده');
+        } else if (m == 'remove') {
+          StbPmtFixMemo.set(ch.id, false);
+          AppLog.add('PLAYER', 'الريسيفر بقى باعت PMT سليم لـ ${ch.name} — هترجع تتفتح عادي');
+        }
+      }
+      if (noPicture && nc is MpvChEngine && !nc.deep && !_deepTried && !ch.radio && !(nc.mode == 'hw' && !MpvChEngine.directBroken)) {
+        AppLog.add('PLAYER', 'صوت من غير صورة — هجرب تاني بفحص أعمق للبث');
+        _deepNext = true;
+        await _open(retry: true, attempt: attempt);
+        return;
+      }
+      if (noPicture && nc is MpvChEngine && nc.deep) {
+        AppLog.add('PLAYER', 'حتى بالفحص الأعمق mpv ملقاش صورة للقناة دي (شوف سطر «تحليل أول … MB» و«تراك الصورة» فوق)');
+      }
+      if (noPicture && nc is MpvChEngine && nc.mode == 'hw' && !MpvChEngine.directBroken) {
+        MpvChEngine.directBroken = true;
+        AppLog.add('PLAYER', 'كارت الشاشة المباشر من غير صورة — هجرب التلقائي');
+        await _open(retry: true, attempt: attempt);
+        return;
+      }
+      _poke();
+      unawaited(_audioOnOpen(gen, nc)); // chedit9
+      unawaited(_extAfterOpen()); // extaudio
+    } catch (e) {
+      if (identical(_pending, c)) _pending = null;
+      final startFailed = c is MpvChEngine && c.startFailed;
+      try {
+        await c?.close();
+      } catch (_) {}
+      if (gen != _gen || !mounted) return;
+      AppLog.add('PLAYER', 'خطأ ${ch.name} (محاولة ${attempt + 1}): $e');
+      if (e is TsNeedFix && !_fixNext) {
+        AppLog.add('PLAYER', '${ch.name}: هفتحها تاني بتصليح الـ PMT على طول (من غير ما أستنى المهلة)');
+        _fixNext = true;
+        return _open(retry: true, attempt: attempt);
+      }
+      if (c is MpvChEngine && c.mode == 'hw' && !MpvChEngine.directBroken) {
+        // chedit7: «كارت الشاشة مباشر» منفعش → تلقائي لحد ما التطبيق يتقفل (من غير ما نغيّر الإعداد)
+        MpvChEngine.directBroken = true;
+        AppLog.add('PLAYER', 'كارت الشاشة المباشر منفعش — هجرب التلقائي');
+        return _open(retry: true, attempt: attempt);
+      }
+      if (startFailed) {
+        // المشغّل الجديد مقدرش يبدأ خالص على الموبايل ده → نرجع للقديم للمرة دي من غير ما نغيّر الاختيار
+        AppLog.add('PLAYER', 'المشغّل الجديد مقدرش يبدأ — هجرب القديم');
+        engine = 'exo';
+        return _open(retry: true, attempt: attempt);
+      }
+      // hd1: mpv ملقاش تراكات/المهلة خلصت → مرة واحدة بفحص أعمق قبل أي حاجة تانية
+      if (c is MpvChEngine && !c.deep && !_deepTried && !ch.radio && (e is TimeoutException || '$e'.contains('No video or audio streams'))) {
+        AppLog.add('PLAYER', 'mpv ملقاش صورة/تراكات في الفحص العادي — هجرب تاني بفحص أعمق للبث');
+        if (url != null) await _diagStream(url!);
+        if (gen != _gen || !mounted) return;
+        _deepNext = true;
+        return _open(retry: true, attempt: attempt);
+      }
+      if (attempt == 0 && e is TimeoutException && url != null && !_deepTried) await _diagStream(url!);
+      if (attempt == 0 && e is TimeoutException) {
+        AppLog.add('PLAYER', 'المهلة خلصت — محاولة تانية أوتوماتيك');
+        return _open(retry: true, attempt: 1);
+      }
+      final m = e is StateError ? e.message : stbPlayerError('$e');
+      setState(() {
+        loading = false;
+        err = m;
+        detail = [if (url != null) 'الرابط: ${url!.split('?').first}', 'المحاولات: ${attempt + 1}', 'الخطأ: $e'].join('\n');
+      });
+    }
+  }
+
+  /// chedit7: الريسيفر بيبث القناة اللي شغالة عليه بس (تيونر واحد) → نغيّرها عليه الأول بنفس أمر 1000 المجرّب، ونتأكد بطلب 3
+  /// false = اتلغى (قناة تانية اتفتحت/الصفحة اتقفلت)
+  Future<bool> _tuneReceiverFirst(int gen) async {
+    final target = ch;
+    final mode = stbZapMode();
+    final cur = mode == 'no' ? null : await widget.gm.playingId();
+    if (gen != _gen || !mounted) return false;
+    final d = zapDecision(mode, cur, target.id);
+    if (d == 'skip-off') {
+      AppLog.add('PLAYER', 'تغيير القناة على الريسيفر: مقفول من الإعدادات');
+      return true;
+    }
+    if (d == 'skip-same') {
+      AppLog.add('PLAYER', 'الريسيفر شغال على ${target.name} أصلاً — مش محتاج أغيّر');
+      return true;
+    }
+    if (d == 'ask') {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: const Text('أغيّر القناة على الريسيفر؟'),
+          content: Text('«${target.name}» مش شغالة على الريسيفر دلوقتي، والريسيفر بيبعت للموبايل القناة اللي شغال عليها بس (فيه تيونر واحد).\nالتلفزيون هيتغير لنفس القناة.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('شغّل من غير تغيير')),
+            FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('غيّرها')),
+          ],
+        ),
+      );
+      if (gen != _gen || !mounted) return false;
+      if (ok != true) {
+        AppLog.add('PLAYER', 'تغيير القناة على الريسيفر: اخترت من غير تغيير');
+        return true;
+      }
+    }
+    AppLog.add('PLAYER', 'بغيّر الريسيفر لـ ${target.name} (1000) — كان على ${cur ?? '-'}');
+    try {
+      await widget.gm.zap(target);
+    } catch (e) {
+      AppLog.add('PLAYER', 'تغيير القناة على الريسيفر فشل: $e');
+      if (mounted) toast(context, 'مقدرتش أغيّر القناة على الريسيفر — هجرب أشغّلها برضو');
+      return gen == _gen && mounted;
+    }
+    final sw = Stopwatch()..start();
+    var ok = false;
+    while (sw.elapsedMilliseconds < 5000) {
+      await Future.delayed(const Duration(milliseconds: 500));
+      if (gen != _gen || !mounted) return false;
+      if (await widget.gm.playingId() == target.id) {
+        ok = true;
+        break;
+      }
+    }
+    if (gen != _gen || !mounted) return false;
+    if (ok) {
+      AppLog.add('PLAYER', 'الريسيفر اتغيّر لـ ${target.name} ✓ بعد ${sw.elapsedMilliseconds}ms — مستني ثانية يظبط');
+      RelayPolicy.noteSwitch();
+      kStbPlaying.value = target.id;
+      await Future.delayed(const Duration(milliseconds: 1200));
+    } else {
+      AppLog.add('PLAYER', 'الريسيفر ماأكدش إنه اتغيّر لـ ${target.name} خلال 5 ثواني — بجرب أشغّل برضو');
+      RelayPolicy.noteSwitch();
+      if (mounted) toast(context, 'الريسيفر ماأكدش تغيير القناة — بجرب أشغّلها');
+    }
+    return gen == _gen && mounted;
+  }
+
+  /// v18: تشخيص قراية بس بعد المهلة: بنفتح الرابط لمدة 6 ثواني ونسجّل الرد (الحالة، النوع، أول بايتات، حجم اللي وصل). مفيش تغيير على الريسيفر.
+  Future<void> _diagStream(String u) async {
+    final cl = HttpClient();
+    try {
+      final req = await cl.getUrl(Uri.parse(u)).timeout(const Duration(seconds: 6));
+      req.headers.set('User-Agent', kGmStreamUA);
+      final sw = Stopwatch()..start();
+      final resp = await req.close().timeout(const Duration(seconds: 6));
+      final h = <String, String>{
+        'content-type': resp.headers.contentType?.toString() ?? '',
+        'content-length': '${resp.contentLength}',
+        'transfer-encoding': resp.headers.value('transfer-encoding') ?? '-',
+        'accept-ranges': resp.headers.value('accept-ranges') ?? '-',
+      };
+      AppLog.add('PLAYER', 'DIAG ${u.split('?').first} → ${resp.statusCode} type=${h['content-type'] ?? '-'} len=${h['content-length'] ?? '-'} te=${h['transfer-encoding'] ?? '-'} ranges=${h['accept-ranges'] ?? '-'} بعد ${sw.elapsedMilliseconds}ms');
+      // hd1: لحد 2 MB أو 8 ثواني، وبعدين تحليل TS (sync في أي مكان، PAT/PMT، تشفير)
+      final got = BytesBuilder(copy: false);
+      var total = 0;
+      try {
+        await for (final chunk in resp.timeout(const Duration(seconds: 6))) {
+          total += chunk.length;
+          if (got.length < 2 * 1024 * 1024) got.add(chunk);
+          if (total >= 2 * 1024 * 1024 || sw.elapsedMilliseconds > 8000) break;
+        }
+      } on TimeoutException {
+        AppLog.add('PLAYER', 'DIAG مفيش بيانات جديدة لمدة 6 ثواني');
+      }
+      final data = got.takeBytes();
+      final head = data.take(16).map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ');
+      final r = tsAnalyze(data, videoHint: TsFixSpec.fromRaw(ch.raw).videoPid);
+      AppLog.add('PLAYER', 'DIAG وصل $total بايت في ${sw.elapsedMilliseconds}ms (${(total * 8 / max(1, sw.elapsedMilliseconds) / 1000).toStringAsFixed(1)} Mbps) • أول بايتات: ${head.isEmpty ? '-' : head} • شكل MPEG-TS: ${r.synced ? 'أيوه (من بايت ${r.offset}، باكت ${r.pktSize})' : 'لأ'}');
+      AppLog.add('PLAYER', 'DIAG ${tsSummary(r, data.length)}');
+    } catch (e) {
+      AppLog.add('PLAYER', 'DIAG ✗ $e');
+    } finally {
+      cl.close();
+    }
+  }
+
+  void _retryLater(String why) {
+    final c = vc;
+    c?.removeListener(_onTick);
+    if (retries < 3) {
+      retries++;
+      setState(() => err = '$why — بعيد الاتصال ($retries/3)...');
+      Future.delayed(const Duration(seconds: 2), () {
+        if (mounted) _open(retry: true);
+      });
+    } else {
+      setState(() => err = stbPlayerError(why));
+    }
+  }
+
+  void _onTick() {
+    final c = vc;
+    if (c == null || !mounted) return;
+    if (noPicture && c.size.width > 0) setState(() => noPicture = false); // الصورة وصلت متأخر
+    if (c.hasError) {
+      final d = c.errorDescription ?? '';
+      AppLog.add('PLAYER', 'وقف: $d');
+      detail = [if (url != null) 'الرابط: ${url!.split('?').first}', 'الخطأ: $d'].join('\n');
+      _retryLater('البث وقف');
+      return;
+    }
+    setState(() {});
+  }
+
+  /// كل 2 ثانية: لو البث واقف (الوقت مش بيتحرك 10 ثواني) نعيد الاتصال
+  void _watchdog() {
+    final c = vc;
+    if (c == null || !mounted || loading || err != null) return;
+    final pos = c.position, prev = _lastPos;
+    if (pos == prev) {
+      _sameMs += 2000;
+    } else {
+      _sameMs = 0;
+      _goodMs += 2000;
+      if (_goodMs >= 30000) retries = 0; // اشتغل كويس 30 ثانية → نرجّع العداد
+    }
+    _lastPos = pos;
+    if (playerStalled(playing: c.isPlaying, pos: pos, lastPos: prev, sameForMs: _sameMs)) {
+      AppLog.add('PLAYER', 'البث علّق ${_sameMs ~/ 1000} ثانية — بعيد');
+      _sameMs = 0;
+      _retryLater('البث علّق');
+    }
+  }
+
+  void _step(int d) {
+    if (widget.list.length < 2) return;
+    HapticFeedback.selectionClick();
+    idx = (idx + d) % widget.list.length;
+    if (idx < 0) idx += widget.list.length;
+    _showHud('${ch.index + 1}  ${ch.name}');
+    _open();
+  }
+
+  void _goTo(int i) {
+    idx = i;
+    _showHud('${ch.index + 1}  ${ch.name}');
+    _open();
+  }
+
+  Future<void> _setFull(bool on) async {
+    full = on;
+    if (on) {
+      await SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    } else {
+      await SystemChrome.setPreferredOrientations(rotLock ? [DeviceOrientation.portraitUp] : const []);
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _toggleRotLock() async {
+    rotLock = !rotLock;
+    if (rotLock) {
+      final land = MediaQuery.of(context).orientation == Orientation.landscape;
+      await SystemChrome.setPreferredOrientations(land ? [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight] : [DeviceOrientation.portraitUp]);
+      _showHud(land ? 'الشاشة اتقفلت بالعرض' : 'الشاشة اتقفلت بالطول');
+    } else {
+      await SystemChrome.setPreferredOrientations(full ? [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight] : const []);
+      _showHud('اللف رجع عادي');
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _external() async {
+    final u = url;
+    if (u == null) return;
+    final ok = await Native.openVideo(u);
+    if (!ok && mounted) {
+      await Clipboard.setData(ClipboardData(text: u));
+      if (mounted) toast(context, 'مفيش مشغل خارجي — الرابط اتنسخ');
+    }
+  }
+
+  Future<void> _pip() async {
+    final s = vc?.size ?? Size.zero;
+    final ok = await PlayerNative.pip(s.width > 0 ? s.width.round() : 16, s.height > 0 ? s.height.round() : 9);
+    if (!ok && mounted) toast(context, 'الموبايل ده مش بيدعم صورة جوه صورة (محتاج أندرويد 8+)');
+  }
+
+  Future<void> _numberEntry() async {
+    final t = await askText(context, 'رقم القناة', type: TextInputType.number, hint: 'مثلاً 25');
+    final n = int.tryParse(t?.trim() ?? '');
+    if (n == null || !mounted) return;
+    final i = playerIndexOfNumber(widget.list, n);
+    if (i == null) {
+      toast(context, 'مفيش قناة رقم $n في القايمة دي');
+      return;
+    }
+    _goTo(i);
+  }
+
+  Future<void> _audioTracks() async {
+    final c = vc;
+    if (c == null) return;
+    final tracks = c.audioTracksSupported ? await c.audioTracks() : <ChAudio>[];
+    if (!mounted) return;
+    final ext = ExtAudioStore.load();
+    _extCount = ext.length;
+    if (tracks.length < 2 && ext.isEmpty && _ext == null) {
+      final why = !c.audioTracksSupported
+          ? 'المشغل مش بيدعم اختيار الصوت على الموبايل ده'
+          : tracks.isEmpty
+              ? 'القناة مش باعتة معلومات الصوت'
+              : 'القناة دي فيها صوت واحد بس';
+      toast(context, '$why — تقدر تضيف أصوات من النت من ⋮ ← أصوات خارجية');
+      return;
+    }
+    final fav = ChAudioPref.favLang;
+    final id = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: kSurface,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (s) => StatefulBuilder(
+        builder: (s, ss) => SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: MediaQuery.of(s).size.height * 0.85),
+            child: ListView(shrinkWrap: true, children: [
+              const ListTile(
+                title: Text('الصوت / اللغة', style: TextStyle(fontWeight: FontWeight.w700)),
+                subtitle: Text('اختيارك بيتحفظ للقناة دي ويتختار لوحده المرة الجاية (على الموبايل بس — صوت التلفزيون زي ما هو)', style: TextStyle(fontSize: 11.5, color: kMuted)),
+              ),
+              for (var i = 0; i < tracks.length; i++)
+                ListTile(
+                  leading: Icon(tracks[i].selected && _ext == null ? Icons.radio_button_checked_rounded : Icons.radio_button_off_rounded, color: kGold),
+                  title: Text(chAudioName(tracks[i], i)),
+                  subtitle: tracks[i].channels == null ? null : Text('${tracks[i].channels} قنوات صوت${tracks[i].codec == null ? '' : ' • ${tracks[i].codec}'}'),
+                  trailing: (tracks[i].language ?? '').trim().isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: 'خليها لغة الصوت المفضلة لكل القنوات',
+                          icon: Icon(chLangSame(tracks[i].language, fav) ? Icons.star_rounded : Icons.star_outline_rounded, color: kGold),
+                          onPressed: () {
+                            final on = chLangSame(tracks[i].language, fav);
+                            ChAudioPref.setFavLang(on ? '' : tracks[i].language!.trim());
+                            Navigator.pop(s, tracks[i].id);
+                            toast(context, on ? 'اتشالت اللغة المفضلة' : 'لغة الصوت المفضلة: ${tracks[i].language} (لأي قناة مش مختار لها صوت)');
+                          },
+                        ),
+                  onTap: () => Navigator.pop(s, tracks[i].id),
+                ),
+              if (ext.isNotEmpty || _ext != null) ...[
+                const Divider(height: 1),
+                ListTile(
+                  dense: true,
+                  title: Text('أصوات خارجية', style: TextStyle(fontWeight: FontWeight.w700, color: kGold)),
+                  subtitle: Text('من النت فوق صورة الريسيفر — صوت القناة بيتكتم', style: TextStyle(fontSize: 11.5, color: kMuted)),
+                ),
+                if (_ext != null) ...[
+                  ListTile(
+                    leading: Icon(Icons.undo_rounded, color: kGold),
+                    title: const Text('صوت القناة الأصلي'),
+                    onTap: () => Navigator.pop(s, 'orig'),
+                  ),
+                  ListTile(
+                    leading: Icon(Icons.timer_outlined, color: kGold),
+                    title: Text('التأخير: ${extDelayLabel(_extDelay)}'),
+                    subtitle: const Text('التعليق سابق الصورة → زوّد (+) • متأخر عنها → قلّل (−)', style: TextStyle(fontSize: 11, color: kMuted)),
+                    trailing: Directionality(
+                      textDirection: TextDirection.ltr,
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        IconButton(
+                          tooltip: 'قلّل نص ثانية',
+                          icon: const Icon(Icons.remove_circle_outline_rounded),
+                          onPressed: () async {
+                            await _extNudge(-kExtDelayStep);
+                            ss(() {});
+                          },
+                        ),
+                        IconButton(
+                          tooltip: 'زوّد نص ثانية',
+                          icon: const Icon(Icons.add_circle_outline_rounded),
+                          onPressed: () async {
+                            await _extNudge(kExtDelayStep);
+                            ss(() {});
+                          },
+                        ),
+                      ]),
+                    ),
+                  ),
+                ],
+                for (var i = 0; i < ext.length; i++)
+                  ListTile(
+                    leading: Icon(_ext?.a.url == ext[i].url ? Icons.radio_button_checked_rounded : Icons.radio_button_off_rounded, color: kGold),
+                    title: Text(ext[i].name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    onTap: () => Navigator.pop(s, 'ext:$i'),
+                  ),
+              ],
+              ListTile(
+                leading: const Icon(Icons.library_music_outlined),
+                title: Text(ext.isEmpty ? 'ضيف أصوات خارجية (من النت)' : 'إدارة الأصوات الخارجية'),
+                onTap: () => Navigator.pop(s, 'mgr'),
+              ),
+            ]),
+          ),
+        ),
+      ),
+    );
+    if (id == null || !mounted) return;
+    if (id == 'mgr') {
+      await _extManage();
+      return;
+    }
+    if (id == 'orig') {
+      await _extStop(why: 'رجعت لصوت القناة');
+      await ExtAudioStore.chSet(ch.id, '', _extDelay);
+      return;
+    }
+    if (id.startsWith('ext:')) {
+      final a = ext[int.parse(id.substring(4))];
+      if (_ext?.a.url == a.url) return;
+      final d = _ext != null ? _extDelay : (ExtAudioStore.chOf(ch.id)?.delay ?? 0);
+      await ExtAudioStore.chSet(ch.id, a.url, d);
+      await _extStart(a, delay: d);
+      return;
+    }
+    if (_ext != null) {
+      await _extStop(why: 'اخترت صوت من القناة');
+      await ExtAudioStore.chSet(ch.id, '', _extDelay);
+    }
+    if (!c.audioTracksSupported || !identical(vc, c)) return;
+    await c.selectAudio(id);
+    final k = tracks.indexWhere((x) => x.id == id);
+    if (k >= 0) {
+      await ChAudioPref.set(ch.id, tracks[k], k);
+      AppLog.add('PLAYER', 'الصوت: اخترت ${chAudioName(tracks[k], k)} — اتحفظ للقناة ${ch.name}');
+    }
+  }
+
+  Future<void> _setBright(double v) async {
+    bright = v.clamp(0.02, 1.0);
+    final ok = await PlayerNative.brightness(bright);
+    if (mounted) setState(() => _dimOnly = !ok);
+  }
+
+  // ---------- السحب: يمين = الصوت • شمال = الإضاءة • النص = القناة ----------
+  void _vStart(DragStartDetails d) {
+    _dragStartX = d.localPosition.dx;
+    _dragAcc = 0;
+  }
+
+  void _vUpdate(DragUpdateDetails d, double w, double h) {
+    final x = _dragStartX ?? w / 2;
+    final dv = -d.delta.dy / (h * 0.7);
+    if (x > w * 0.62) {
+      vol = (vol + dv).clamp(0.0, 1.0);
+      _setVol(vol);
+      _showHud('الصوت ${(vol * 100).round()}%');
+    } else if (x < w * 0.38) {
+      final b = ((bright < 0 ? 0.5 : bright) + dv).clamp(0.02, 1.0);
+      _setBright(b);
+      _showHud('الإضاءة ${(b * 100).round()}%');
+    } else {
+      _dragAcc += d.delta.dy;
+    }
+  }
+
+  void _vEnd(DragEndDetails d, double w) {
+    final x = _dragStartX ?? w / 2;
+    if (x > w * 0.62) Store.p.setDouble('player_vol', vol);
+    if (x >= w * 0.38 && x <= w * 0.62 && (_dragAcc.abs() > 60 || (d.primaryVelocity ?? 0).abs() > 500)) {
+      _step(_dragAcc < 0 ? 1 : -1); // لفوق = القناة اللي بعدها
+    }
+    _dragStartX = null;
+  }
+
+  Widget _video(ChEngine c, Size box) {
+    final ar = c.aspectRatio == 0 ? 16 / 9 : c.aspectRatio;
+    Widget v = c.view();
+    switch (aspect) {
+      case 1:
+        v = SizedBox.expand(child: FittedBox(fit: BoxFit.cover, clipBehavior: Clip.hardEdge, child: SizedBox(width: c.size.width > 0 ? c.size.width : 1600, height: c.size.height > 0 ? c.size.height : 900, child: v)));
+      case 2:
+        v = AspectRatio(aspectRatio: 16 / 9, child: v);
+      case 3:
+        v = AspectRatio(aspectRatio: 4 / 3, child: v);
+      default:
+        v = AspectRatio(aspectRatio: ar, child: v);
+    }
+    final z = kZoomSteps[zoom];
+    return ClipRect(child: Transform.scale(scale: z, child: Center(child: v)));
+  }
+
+  // ---------- قايمة القنوات جوه المشغل ----------
+  Widget _listPanel(double w) {
+    final favs = (_spGetH(() => Store.p.getStringList('stb_favs')) ?? []).toSet();
+    final recent = [for (final r in _spGetH(() => StbPrefs.recent) ?? const <({String id, String name, bool radio})>[]) '${r.radio ? 1 : 0}:${r.id}'];
+    final shown = playerFilter(widget.list, listTab, listQ, favs: favs, recentKeys: recent);
+    final tabs = <(String, String)>[('all', 'الكل'), ('fav', 'المفضلة'), ('recent', 'آخر قنوات'), for (final g in _spGetH(() => StbPrefs.groups) ?? const <StbGroup>[]) ('group:${g.name}', g.name)];
+    return Positioned(
+      top: 0,
+      bottom: 0,
+      right: 0,
+      width: min(w * 0.86, 380),
+      child: Material(
+        color: const Color(0xEE101317),
+        child: SafeArea(
+          left: false,
+          child: Column(children: [
+            Row(children: [
+              const SizedBox(width: 12),
+              Expanded(child: Text('القنوات (${widget.list.length})', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700))),
+              IconButton(icon: const Icon(Icons.close_rounded, color: Colors.white), onPressed: () => setState(() => listOpen = false)),
+            ]),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              child: TextField(
+                style: const TextStyle(color: Colors.white),
+                decoration: const InputDecoration(prefixIcon: Icon(Icons.search_rounded), hintText: 'دوّر بالاسم أو الرقم', isDense: true),
+                onChanged: (v) => setState(() => listQ = v.trim()),
+              ),
+            ),
+            SizedBox(
+              height: 44,
+              child: ListView(scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4), children: [
+                for (final t in tabs)
+                  Padding(
+                    padding: const EdgeInsetsDirectional.only(end: 6),
+                    child: ChoiceChip(label: Text(t.$2, style: const TextStyle(fontSize: 12)), selected: listTab == t.$1, showCheckmark: false, onSelected: (_) => setState(() => listTab = t.$1)),
+                  ),
+              ]),
+            ),
+            Expanded(
+              child: shown.isEmpty
+                  ? const Center(child: Text('مفيش قنوات هنا', style: TextStyle(color: kMuted)))
+                  : ListView.builder(
+                      itemCount: shown.length,
+                      itemBuilder: (_, j) {
+                        final i = shown[j];
+                        final c = widget.list[i];
+                        return ListTile(
+                          dense: true,
+                          selected: i == idx,
+                          selectedColor: kGold,
+                          textColor: Colors.white,
+                          leading: SizedBox(width: 40, child: Text('${c.index + 1}', style: const TextStyle(color: kMuted))),
+                          title: Text(c.name, overflow: TextOverflow.ellipsis),
+                          trailing: (favs.contains(c.id) || c.fav) ? Icon(Icons.star_rounded, size: 16, color: kGold) : null,
+                          onTap: () {
+                            setState(() => listOpen = false);
+                            _goTo(i);
+                          },
+                        );
+                      },
+                    ),
+            ),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  Widget _btn(IconData i, String tip, VoidCallback on, {double size = 30}) => IconButton(
+      icon: Icon(i, size: size, color: Colors.white),
+      tooltip: tip,
+      onPressed: () {
+        on();
+        _poke();
+      });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = vc;
+    final playing = c?.isPlaying == true;
+    final buffering = c != null && c.isBuffering && !loading && err == null;
+    final pip = kPip.value;
+    return PopScope(
+      canPop: !full && !listOpen,
+      onPopInvokedWithResult: (did, _) {
+        if (did) return;
+        if (listOpen) {
+          setState(() => listOpen = false);
+        } else if (full) {
+          _setFull(false);
+        }
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: SafeArea(
+          top: !full && !pip,
+          bottom: !full && !pip,
+          child: LayoutBuilder(builder: (context, box) {
+            final w = box.maxWidth, h = box.maxHeight;
+            return GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => overlay ? setState(() => overlay = false) : _poke(),
+              onHorizontalDragEnd: (d) {
+                final v = d.primaryVelocity ?? 0;
+                if (v.abs() > 400) _step(v < 0 ? 1 : -1);
+              },
+              onVerticalDragStart: _vStart,
+              onVerticalDragUpdate: (d) => _vUpdate(d, w, h),
+              onVerticalDragEnd: (d) => _vEnd(d, w),
+              child: Stack(children: [
+                Positioned.fill(
+                  child: Center(
+                    child: c != null && c.isInitialized && !noPicture
+                        ? _video(c, Size(w, h))
+                        : (noPicture
+                            ? Padding(
+                                padding: const EdgeInsets.all(24),
+                                child: Text(
+                                    engine == 'exo'
+                                        ? 'الصوت شغال بس الموبايل مش بيعرف يعرض صورة القناة دي — جرّب «المشغّل الجديد» من ⋮'
+                                        : 'الصوت شغال بس القناة مش باعتة صورة — جرّب «مشغل خارجي» من ⋮',
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(color: kMuted)),
+                              )
+                            : widget.demo
+                                ? Container(
+                                    decoration: const BoxDecoration(gradient: LinearGradient(colors: [Color(0xFF1B2735), Color(0xFF090A0F)], begin: Alignment.topLeft, end: Alignment.bottomRight)),
+                                    alignment: Alignment.center,
+                                    child: const Icon(Icons.live_tv_rounded, size: 80, color: Colors.white12),
+                                  )
+                                : null),
+                  ),
+                ),
+                if (_dimOnly && bright >= 0) Positioned.fill(child: IgnorePointer(child: Container(color: Colors.black.withValues(alpha: (1 - bright) * 0.7)))),
+                if (loading || buffering)
+                  Center(
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      CircularProgressIndicator(color: kGold),
+                      const SizedBox(height: 10),
+                      Text(loading ? 'بيفتح ${ch.name}… (الريسيفر بيجهّز القناة، ممكن ياخد لحد 40 ثانية)' : 'بيحمّل…', style: const TextStyle(color: Colors.white70)),
+                    ]),
+                  ),
+                if (hud.isNotEmpty)
+                  Align(
+                    alignment: const Alignment(0, -0.35),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                      decoration: BoxDecoration(color: Colors.black87, borderRadius: BorderRadius.circular(14)),
+                      child: Text(hud, style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w700)),
+                    ),
+                  ),
+                if (err != null && !loading)
+                  Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
+                        const Icon(Icons.error_outline_rounded, color: kBad, size: 40),
+                        const SizedBox(height: 8),
+                        Text(err!, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white)),
+                        if (detail.isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          Directionality(
+                            textDirection: TextDirection.ltr,
+                            child: SelectableText(detail, textAlign: TextAlign.left, style: const TextStyle(color: Colors.white54, fontSize: 11)),
+                          ),
+                          TextButton.icon(
+                            onPressed: () {
+                              Clipboard.setData(ClipboardData(text: detail));
+                              toast(context, 'اتنسخت التفاصيل');
+                            },
+                            icon: const Icon(Icons.copy_rounded, size: 16),
+                            label: const Text('نسخ التفاصيل'),
+                          ),
+                        ],
+                        const SizedBox(height: 12),
+                        Wrap(spacing: 8, children: [
+                          FilledButton.icon(onPressed: () => _open(), icon: const Icon(Icons.refresh_rounded), label: const Text('جرّب تاني')),
+                          if (url != null) OutlinedButton.icon(onPressed: _external, icon: const Icon(Icons.open_in_new_rounded), label: const Text('مشغل خارجي')),
+                        ]),
+                      ]),
+                    ),
+                  ),
+                if (_recPath != null && (!overlay || pip)) Positioned(top: 6, left: 6, child: IgnorePointer(ignoring: pip, child: _recPill())),
+                if (overlay && !pip) ...[
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    child: Container(
+                      decoration: const BoxDecoration(gradient: LinearGradient(colors: [Colors.black87, Colors.transparent], begin: Alignment.topCenter, end: Alignment.bottomCenter)),
+                      padding: const EdgeInsets.only(bottom: 18),
+                      child: Row(children: [
+                        _btn(Icons.arrow_back_rounded, 'رجوع', () => full ? _setFull(false) : Navigator.pop(context), size: 26),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(color: kGold, borderRadius: BorderRadius.circular(8)),
+                          child: Text('${ch.index + 1}', style: const TextStyle(color: Colors.black, fontWeight: FontWeight.w800)),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(child: Text(ch.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 16))),
+                        if (ch.hd) const Badge2('HD'),
+                        if (_recPath != null) _recPill() else if (!widget.demo) _btn(Icons.fiber_manual_record_rounded, 'سجّل القناة دي (على الموبايل)', _recToggle, size: 24),
+                        if (_audN >= 2 || _extCount > 0 || _ext != null) _btn(_ext != null ? Icons.headphones_rounded : Icons.audiotrack_rounded, 'الصوت / اللغة', _audioTracks, size: 24), // chedit9 + extaudio
+                        _btn(Icons.picture_in_picture_alt_rounded, 'صورة جوه صورة', _pip, size: 24),
+                        PopupMenuButton<String>(
+                          icon: const Icon(Icons.more_vert_rounded, color: Colors.white),
+                          onSelected: (v) async {
+                            if (v == 'ext') await _external();
+                            if (v == 'engine') {
+                              engine = engine == 'mpv' ? 'exo' : 'mpv';
+                              await Store.p.setString('stb_engine', engine);
+                              _showHud(engine == 'mpv' ? 'المشغّل الجديد' : 'المشغّل القديم');
+                              _open();
+                            }
+                            if (v == 'audio') await _audioTracks();
+                            if (v == 'extmgr') await _extManage();
+                            if (v == 'num') await _numberEntry();
+                            if (v == 'zoom') {
+                              setState(() => zoom = (zoom + 1) % kZoomSteps.length);
+                              _showHud('تكبير ×${kZoomSteps[zoom]}');
+                            }
+                            if (v == 'tv') {
+                              await widget.gm.zap(ch).catchError((_) {});
+                              if (context.mounted) toast(context, 'اتشغلت على التلفزيون');
+                            }
+                            if (v == 'copy' && url != null) {
+                              await Clipboard.setData(ClipboardData(text: url!));
+                              if (context.mounted) toast(context, 'الرابط اتنسخ');
+                            }
+                          },
+                          itemBuilder: (_) => [
+                            PopupMenuItem(value: 'zoom', child: Text('تكبير الصورة (دلوقتي ×${kZoomSteps[zoom]})')),
+                            const PopupMenuItem(value: 'audio', child: Text('الصوت / اللغة')),
+                            const PopupMenuItem(value: 'extmgr', child: Text('أصوات خارجية (من النت)')),
+                            const PopupMenuItem(value: 'num', child: Text('اكتب رقم القناة')),
+                            const PopupMenuItem(value: 'tv', child: Text('شغّلها على التلفزيون كمان')),
+                            PopupMenuItem(value: 'engine', child: Text(engine == 'mpv' ? 'المشغّل: الجديد ✓ (دوس للقديم)' : 'المشغّل: القديم ✓ (دوس للجديد)')),
+                            const PopupMenuItem(value: 'ext', child: Text('مشغل خارجي (VLC...)')),
+                            const PopupMenuItem(value: 'copy', child: Text('انسخ رابط البث')),
+                          ],
+                        ),
+                      ]),
+                    ),
+                  ),
+                  // أزرار القناة اللي قبل/بعد على الجنب (زي ريموت)
+                  Positioned(
+                    right: 6,
+                    top: h * 0.3,
+                    child: Column(children: [
+                      _round(Icons.keyboard_arrow_up_rounded, 'القناة اللي بعدها', () => _step(1)),
+                      const SizedBox(height: 10),
+                      _round(Icons.keyboard_arrow_down_rounded, 'القناة اللي قبلها', () => _step(-1)),
+                    ]),
+                  ),
+                  Positioned(
+                    bottom: 0,
+                    left: 0,
+                    right: 0,
+                    child: Container(
+                      decoration: const BoxDecoration(gradient: LinearGradient(colors: [Colors.transparent, Colors.black87], begin: Alignment.topCenter, end: Alignment.bottomCenter)),
+                      padding: const EdgeInsets.fromLTRB(4, 18, 4, 2),
+                      child: Directionality(
+                        textDirection: TextDirection.ltr,
+                        child: Row(children: [
+                          _btn(Icons.skip_previous_rounded, 'القناة اللي قبلها', () => _step(-1)),
+                          _btn(playing ? Icons.pause_rounded : Icons.play_arrow_rounded, playing ? 'وقف' : 'شغّل', () {
+                            if (c == null) return;
+                            playing ? c.pause() : c.play();
+                          }, size: 36),
+                          _btn(Icons.skip_next_rounded, 'القناة اللي بعدها', () => _step(1)),
+                          Icon(vol == 0 ? Icons.volume_off_rounded : Icons.volume_up_rounded, color: Colors.white, size: 20),
+                          Expanded(
+                            child: Slider(
+                              value: vol,
+                              activeColor: kGold,
+                              onChanged: (v) {
+                                setState(() => vol = v);
+                                _setVol(v);
+                                _poke();
+                              },
+                              onChangeEnd: (v) => Store.p.setDouble('player_vol', v),
+                            ),
+                          ),
+                          _btn(Icons.aspect_ratio_rounded, 'شكل الصورة', () {
+                            setState(() => aspect = (aspect + 1) % kAspectModes.length);
+                            Store.p.setInt('player_aspect', aspect);
+                            _showHud(kAspectModes[aspect]);
+                          }, size: 24),
+                          _btn(rotLock ? Icons.screen_lock_rotation_rounded : Icons.screen_rotation_rounded, rotLock ? 'فك قفل اللف' : 'اقفل اللف', _toggleRotLock, size: 24),
+                          _btn(Icons.format_list_numbered_rounded, 'القنوات', () => setState(() => listOpen = true), size: 26),
+                          _btn(full ? Icons.fullscreen_exit_rounded : Icons.fullscreen_rounded, 'ملء الشاشة', () => _setFull(!full), size: 28),
+                        ]),
+                      ),
+                    ),
+                  ),
+                ],
+                if (listOpen) _listPanel(w),
+              ]),
+            );
+          }),
+        ),
+      ),
+    );
+  }
+
+  Widget _round(IconData i, String tip, VoidCallback on) => Material(
+        color: Colors.black54,
+        shape: const CircleBorder(),
+        child: IconButton(
+          tooltip: tip,
+          icon: Icon(i, color: Colors.white, size: 30),
+          onPressed: () {
+            on();
+            _poke();
+          },
+        ),
+      );
+}
+
+extension _StrEmpty on String {
+  String ifEmpty(String d) => isEmpty ? d : this;
+}
+
+
+// ======== link_usage.dart ========
+// ===================== استهلاك الأجهزة (A2R Link على الموبايلات + A2R-PC على الكمبيوتر) =====================
+// كل جهاز فيه A2R Link بيشغّل سيرفر صغير على 47810 (والبحث UDP 47811). بنربطه مرة بكود من 6 أرقام
+// وبعدين بنسحب منه JSON على واي فاي البيت بس. الكمبيوتر بيتسحب من A2R-PC.exe (v1.4) على /usage بنفس توكن تبويب الكمبيوتر.
+const int kLinkHttpPort = 47810, kLinkUdpPort = 47811;
+const int kLinkKeepDays = 62;
+
+// ===== من A2R-Home: مجموعات ومفضلات المشغّل =====
+class StbGroup {
+  String name;
+  List<String> keys;
+  StbGroup(this.name, this.keys);
+  Map<String, dynamic> toJson() => {'n': name, 'k': keys};
+}
+
+String stbKey(StbChannel c) => '${c.radio ? 1 : 0}:${c.id}';
+
+/// رد طلب 1009 → رابط البث. زي G-MScreen: {success:1, url:...} أو {success:≠1, errormsg:...}،
+/// ولو الرابط فيه IP غير الريسيفر (0.0.0.0 أو عنوان داخلي) بنحط IP الريسيفر مكانه
+
+
+/// القناة اللي هنرجعلها في Recall: أول قناة في سجل التطبيق غير اللي شغالة دلوقتي
+({String id, String name, bool radio})? recallTarget(List<({String id, String name, bool radio})> recent, String? current) {
+  for (final e in recent) {
+    if (e.id != current) return e;
+  }
+  return null;
+}
+
+/// بيقرا ملف المجموعات (تصدير A2R Home أو قايمة بسيطة) — بيرجع null لو الملف مش مفهوم
+List<StbGroup>? parseStbGroups(String text) {
+  try {
+    final d = jsonDecode(text);
+    final list = d is Map ? d['groups'] : d;
+    if (list is! List) return null;
+    return [
+      for (final g in list)
+        if (g is Map && '${g['n'] ?? ''}'.trim().isNotEmpty) StbGroup('${g['n']}'.trim(), [for (final k in (g['k'] as List? ?? const [])) '$k'])
+    ];
+  } catch (_) {
+    return null;
+  }
+}
+
+List<StbGroup> mergeStbGroups(List<StbGroup> mine, List<StbGroup> incoming) {
+  final out = [for (final g in mine) StbGroup(g.name, [...g.keys])];
+  for (final g in incoming) {
+    final ex = out.where((x) => x.name == g.name).firstOrNull;
+    if (ex == null) {
+      out.add(StbGroup(g.name, [...g.keys]));
+    } else {
+      for (final k in g.keys) {
+        if (!ex.keys.contains(k)) ex.keys.add(k);
+      }
+    }
+  }
+  return out;
+}
+
+class StbPrefs {
+  static bool get autoReconnect => Store.p.getBool('stb_autoreconnect') ?? true;
+  static set autoReconnect(bool v) => Store.p.setBool('stb_autoreconnect', v);
+
+  static List<({String id, String name, bool radio})> get recent => [
+        for (final e in _jsonList('stb_recent'))
+          if (e is Map) (id: '${e['id']}', name: '${e['n']}', radio: e['r'] == true)
+      ];
+
+  static void addRecent(StbChannel c) {
+    final l = recent.where((e) => !(e.id == c.id && e.radio == c.radio)).toList();
+    l.insert(0, (id: c.id, name: c.name, radio: c.radio));
+    Store.p.setString('stb_recent', jsonEncode([for (final e in l.take(15)) {'id': e.id, 'n': e.name, 'r': e.radio}]));
+  }
+
+  static List<StbGroup> get groups => parseStbGroups(Store.p.getString('stb_groups') ?? '[]') ?? [];
+  static Future<void> saveGroups(List<StbGroup> g) => Store.p.setString('stb_groups', jsonEncode([for (final x in g) x.toJson()]));
+  static bool groupHas(String name, StbChannel c) => groups.where((g) => g.name == name).firstOrNull?.keys.contains(stbKey(c)) ?? false;
+  static List<String> groupsOf(StbChannel c) => [for (final g in groups) if (g.keys.contains(stbKey(c))) g.name];
+}
+
+List<dynamic> _jsonList(String key) {
+  try {
+    final v = jsonDecode(Store.p.getString(key) ?? '[]');
+    return v is List ? v : [];
+  } catch (_) {
+    return [];
+  }
+}
+
