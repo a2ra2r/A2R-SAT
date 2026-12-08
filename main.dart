@@ -927,6 +927,76 @@ class Rx extends ChangeNotifier {
     notifyListeners();
   }
 
+  // ---- نبضة الاتصال (تخلي الجلسة مفتوحة طول ما التطبيق مفتوح) ----
+  Timer? _ka;
+  int _kaFails = 0;
+  bool reconnecting = false;
+
+  bool get keepaliveOn => _ka != null;
+
+  void startKeepalive() {
+    _ka?.cancel();
+    _kaFails = 0;
+    _ka = Timer.periodic(const Duration(seconds: 20), (_) => _kaTick());
+  }
+
+  void stopKeepalive() {
+    _ka?.cancel();
+    _ka = null;
+    _kaFails = 0;
+  }
+
+  Future<void> _kaTick() async {
+    final cl = _c;
+    if (cl == null) return;
+    if (connecting || loadingList || reconnecting) return; // مش بنزاحم طلب شغال
+    try {
+      await cl.playingId(); // طلب خفيف موجود في البروتوكول أصلاً
+      if (_kaFails > 0) AppLog.add('APP', 'الاتصال رجع طبيعي');
+      _kaFails = 0;
+    } catch (e) {
+      _kaFails++;
+      AppLog.add('APP', 'نبضة الاتصال فشلت ($_kaFails): ${errText(e)}');
+      if (_kaFails >= 2) await reconnectNow();
+    }
+  }
+
+  /// بيعيد الاتصال لوحده بعد ما الاتصال يقع. لو الريسيفر مشغول بموبايل تاني
+  /// بنقف فوراً — مش بنلف حول قاعدة إن الريسيفر بيقبل موبايل واحد بس.
+  Future<void> reconnectNow() async {
+    final h = ip;
+    if (h.isEmpty || reconnecting || connecting) return;
+    reconnecting = true;
+    notifyListeners();
+    final wasKa = keepaliveOn;
+    stopKeepalive();
+    try {
+      final old = _c;
+      _c = null;
+      if (old != null) {
+        try {
+          await old.disconnect();
+        } catch (_) {}
+      }
+      for (var i = 0; i < 3; i++) {
+        await Future.delayed(Duration(seconds: 2 + i * 3));
+        final e = await connect(h);
+        if (e == null) {
+          AppLog.add('APP', 'الاتصال بالريسيفر رجع لوحده');
+          break;
+        }
+        if (e.contains('مشغول') || e.contains('اتصال قديم')) {
+          AppLog.add('APP', 'الريسيفر مشغول بموبايل تاني — بطلت المحاولة');
+          break;
+        }
+      }
+    } finally {
+      reconnecting = false;
+      if (wasKa && _c != null) startKeepalive();
+      notifyListeners();
+    }
+  }
+
   // ---- الاتصال ----
   Future<String?> connect(String host) async {
     final h = host.trim();
@@ -956,6 +1026,7 @@ class Rx extends ChangeNotifier {
       connecting = false;
       notifyListeners();
       await refresh();
+      startKeepalive();
       return null;
     } catch (e) {
       error = errText(e);
@@ -968,6 +1039,7 @@ class Rx extends ChangeNotifier {
   }
 
   Future<void> disconnect() async {
+    stopKeepalive();
     final old = _c;
     _c = null;
     chans = const [];
@@ -995,12 +1067,14 @@ class Rx extends ChangeNotifier {
   }
 
   // ---- قراية ----
-  Future<void> refresh() async {
+  Future<void> refresh({bool silent = false}) async {
     final cl = _c;
     if (cl == null || loadingList) return;
-    loadingList = true;
-    error = null;
-    notifyListeners();
+    if (!silent) {
+      loadingList = true;
+      error = null;
+      notifyListeners();
+    }
     try {
       chans = await cl.channels();
       try {
@@ -4579,11 +4653,38 @@ class ChannelsPage extends StatefulWidget {
 class _ChannelsPageState extends State<ChannelsPage> {
   String q = '';
   int filter = 0;
+  int satSel = -1; // -1 = كل الأقمار
+  Timer? _bg;
+
+  @override
+  void initState() {
+    super.initState();
+    satSel = Store.p.getInt('ch_sat') ?? -1;
+    // تحديث في الخلفية طول ما الشاشة مفتوحة — من غير سبينر ومن غير ما نزاحم طلب شغال
+    _bg = Timer.periodic(const Duration(seconds: 40), (_) {
+      final rx = Rx.i;
+      if (!mounted || !rx.ok || rx.loadingList) return;
+      rx.refresh(silent: true);
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final rx = Rx.i;
+      if (!mounted || !rx.ok) return;
+      if (rx.sats.isEmpty) rx.loadSats();
+      if (!rx.loadingList) rx.refresh(silent: true);
+    });
+  }
+
+  @override
+  void dispose() {
+    _bg?.cancel();
+    super.dispose();
+  }
 
   static const _filters = ['الكل', 'تلفزيون', 'راديو', 'HD', 'مقفول', 'مفضلة'];
 
   List<StbChannel> _list(Rx rx) {
     var l = rx.chans;
+    if (satSel >= 0) l = [for (final c in l) if (gmSatOf(c.id) == satSel) c];
     switch (filter) {
       case 1:
         l = [for (final c in l) if (!c.radio) c];
@@ -4636,6 +4737,39 @@ class _ChannelsPageState extends State<ChannelsPage> {
                 ],
               ),
             ),
+            if (rx.sats.isNotEmpty)
+              SizedBox(
+                height: 32,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(left: 6),
+                      child: ChoiceChip(
+                        label: const Text('كل الأقمار', style: TextStyle(fontSize: 11)),
+                        selected: satSel < 0,
+                        onSelected: (_) {
+                          setState(() => satSel = -1);
+                          Store.p.setInt('ch_sat', -1);
+                        },
+                      ),
+                    ),
+                    for (final st in rx.sats)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 6),
+                        child: ChoiceChip(
+                          label: Text(st.name, style: const TextStyle(fontSize: 11)),
+                          selected: satSel == st.index,
+                          onSelected: (_) {
+                            setState(() => satSel = st.index);
+                            Store.p.setInt('ch_sat', st.index);
+                          },
+                        ),
+                      ),
+                  ],
+                ),
+              ),
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 6, 16, 4),
               child: Row(
@@ -4688,7 +4822,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
         borderRadius: BorderRadius.circular(12),
         child: InkWell(
           borderRadius: BorderRadius.circular(12),
-          onTap: () => _watch(context, ch),
+          onTap: () => _actions(context, ch),
           onLongPress: () => _actions(context, ch),
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
@@ -21269,7 +21403,7 @@ class Shell extends StatefulWidget {
   State<Shell> createState() => _ShellState();
 }
 
-class _ShellState extends State<Shell> {
+class _ShellState extends State<Shell> with WidgetsBindingObserver {
   String sec = 'home';
 
   static const Map<String, (String, String)> _head = {
@@ -21291,6 +21425,7 @@ class _ShellState extends State<Shell> {
     super.initState();
     sec = kSection.value;
     kSection.addListener(_onSec);
+    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => Rx.i.loadSaved());
   }
 
@@ -21300,8 +21435,20 @@ class _ShellState extends State<Shell> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     kSection.removeListener(_onSec);
     super.dispose();
+  }
+
+  /// الجلسة بتفضل مفتوحة طول ما التطبيق في المقدمة، وبتقف لما يروح في الخلفية.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState st) {
+    if (Rx.i.client == null) return;
+    if (st == AppLifecycleState.resumed) {
+      Rx.i.startKeepalive();
+    } else if (st == AppLifecycleState.paused || st == AppLifecycleState.detached) {
+      Rx.i.stopKeepalive();
+    }
   }
 
   void _go(String key) {
