@@ -4052,7 +4052,7 @@ Future<void> openLibInEditor(BuildContext c, LibFile f) async {
   }
   var cdxOk = false;
   try {
-    cdxOk = CdxFile.open(bytes).file != null;
+    cdxOk = CdxFile.open(bytes).file != null || CdxBin.decode(bytes).$1 != null;
   } catch (_) {
     cdxOk = false;
   }
@@ -5588,11 +5588,29 @@ class _ChannelsPageState extends State<ChannelsPage> {
   int filter = 0;
   int satSel = -1; // -1 = كل الأقمار
   Timer? _bg;
+  // v5 — زي A2R Home (v-ch5/chedit7/chedit9) بالظبط: القايمة تفتح على القناة الشغالة، تفضل في مكانها وهي بتتحدّث،
+  // والقمر بيتحفظ لكل ريسيفر (ChListCache.satSel بالـS/N) مش اختيار واحد لكل الريسيفرات
+  final ScrollController _sc = ScrollController();
+  final _chWatch = ChScrollWatch();
+  final GlobalKey _row0 = GlobalKey(), _rowPlay = GlobalKey();
+  bool _jumpWant = false; // لسه عايزين نروح للقناة الشغالة (مرة واحدة لكل فتحة)
+  int _jumpWantAt = 0;
+  bool _satAuto = true; // القمر اتختار لوحده (مش بإيدك) في الفتحة دي
+  bool _scrolling = false;
+  List<StbChannel> _cur = const []; // القايمة اللي ظاهرة دلوقتي
+  bool _pending = false; // قراية جديدة مستنية لحد ما تبطّل تحرّك القايمة
+  String _lastPlay = '';
+  bool _wasLoading = false, _progLoad = false;
 
   @override
   void initState() {
     super.initState();
-    satSel = Store.p.getInt('ch_sat') ?? -1;
+    final rx0 = Rx.i;
+    _cur = rx0.chans;
+    _lastPlay = rx0.playing;
+    _wasLoading = rx0.loadingList || rx0.bgLoad;
+    _progLoad = _wasLoading && _cur.isEmpty;
+    rx0.addListener(_onRx);
     // زي A2R Home (chedit7/chedit9): طول ما القايمة مفتوحة بنسأل عن القناة الشغالة بس (طلب 3) كل 10 ثواني —
     // مش بنقرا القايمة كلها تاني. القايمة نفسها بتتقري لما تكون فاضية / أقدم من 10 دقايق / الريسيفر يقول إنها اتغيرت (2002).
     _bg = Timer.periodic(const Duration(seconds: 10), (_) {
@@ -5607,6 +5625,9 @@ class _ChannelsPageState extends State<ChannelsPage> {
       if (!mounted || !rx.ok) return;
       if (rx.chans.isEmpty) await rx.loadSavedList();
       if (!mounted) return;
+      _sync();
+      _savedSat(); // زي _loadSaved في Home: القمر اللي اخترته آخر مرة للريسيفر ده
+      _armJump();
       if (rx.sats.isEmpty) unawaited(rx.loadSats());
       rx.maybeRefresh();
     });
@@ -5615,13 +5636,201 @@ class _ChannelsPageState extends State<ChannelsPage> {
   @override
   void dispose() {
     _bg?.cancel();
+    Rx.i.removeListener(_onRx);
+    _sc.dispose();
     super.dispose();
+  }
+
+  String get _sn => Rx.i.snKey;
+
+  /// v5: كل تغيير في Rx — قايمة جديدة / القناة الشغالة اتغيرت / القراية خلصت (زي _readChannels و _refreshPlaying في Home)
+  void _onRx() {
+    if (!mounted) return;
+    final rx = Rx.i;
+    final loading = rx.loadingList || rx.bgLoad;
+    if (loading && !_wasLoading) _progLoad = _cur.isEmpty && rx.chans.isEmpty; // أول مرة: نروح للقناة مع كل صفحة توصل
+    _sync();
+    if (rx.playing != _lastPlay) {
+      _lastPlay = rx.playing;
+      if (rx.playing.isNotEmpty) _livePlaying(rx.playing);
+    }
+    if (_wasLoading && !loading) {
+      final prog = _progLoad;
+      _progLoad = false;
+      if (_cur.isNotEmpty && (prog || _jumpWant)) unawaited(_jumpPlaying(fresh: true));
+    }
+    _wasLoading = loading;
+  }
+
+  /// القايمة الجديدة من Rx بتتحط مكان القديمة من غير ما القايمة تتنطط (بنفضل على نفس القناة اللي فوق) — chedit9
+  void _sync() {
+    final got = Rx.i.chans;
+    if (identical(got, _cur)) return;
+    if (_scrolling && _cur.isNotEmpty && got.isNotEmpty) {
+      if (!_pending) AppLog.add('STB', 'القنوات: القراية الجديدة جاهزة — مستنية لحد ما تبطّل تحرّك القايمة');
+      _pending = true; // هتتحط أول ما تبطّل تحرّك القايمة
+      return;
+    }
+    final old = _cur.isEmpty ? const <StbChannel>[] : _list(Rx.i);
+    final px = _sc.hasClients ? _sc.position.pixels : 0.0;
+    // طول الصف: اللي اتقاس في آخر قفزة، وإلا من طول القايمة نفسها (الصفوف كلها نفس الطول) — زي chJumpToRow
+    final h = chRowHeightOf(_sc) ??
+        (_sc.hasClients && old.isNotEmpty ? ((_sc.position.maxScrollExtent + _sc.position.viewportDimension - 14) / old.length).clamp(20.0, 200.0) : 46.0);
+    final grew = _cur.isEmpty || got.length > _cur.length;
+    setState(() {
+      _cur = got;
+      _pending = false;
+    });
+    if (old.isEmpty) {
+      if (grew && _jumpWant) _tryJump(); // الصفحات بتوصل واحدة واحدة
+      return;
+    }
+    if (_jumpWant && _chWatch.userAt > _jumpWantAt) {
+      _jumpWant = false; // حرّكت القايمة بإيدك بعد ما فتحت → مش هنطّ، ونفضل على نفس القناة
+      AppLog.add('STB', 'القناة الشغالة: حرّكت القايمة بإيدك — مش هنطّ');
+    }
+    if (!_sc.hasClients || px <= 0 || _jumpWant) {
+      if (_jumpWant) _tryJump();
+      return;
+    }
+    final d = chAnchorShift(old, _list(Rx.i), px, h);
+    if (d != 0) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _sc.hasClients) _sc.position.jumpTo(max(0.0, _sc.position.pixels + d));
+      });
+    }
+  }
+
+  /// زي _refreshPlaying في Home: القناة الشغالة اتغيرت → نروح لها لو مفيش بحث/فلتر ومحرّكتش القايمة بإيدك من قريب
+  void _livePlaying(String got) {
+    final ch = _cur.where((c) => c.id == got).firstOrNull;
+    if (ch == null) return;
+    kStbPlaying.value = got;
+    // القمر مش فلتر بيمنع القفز — لو القمر اتختار لوحده بيتبع القناة الشغالة
+    final filtered = q.trim().isNotEmpty || filter >= 3 || (!_satAuto && satSel >= 0 && gmSatOf(ch.id) != satSel);
+    if (!chLiveJumpOk(dragging: false, dirty: false, selecting: false, filtered: filtered, userScrolled: _chWatch.recent)) return;
+    setState(() {
+      if (filter == 1 || filter == 2) filter = ch.radio ? 2 : 1;
+      if (_satAuto) _autoSat(ch.id);
+    });
+    final i = _list(Rx.i).indexWhere((c) => c.id == got);
+    if (i >= 0) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) chJumpToRow(_sc, i == 0 ? _rowPlay : _row0, _rowPlay, i, guess: 46, count: _list(Rx.i).length);
+      });
+    }
+  }
+
+  /// القمر اللي إنت اخترته آخر مرة للريسيفر ده (لو مفيش قناة شغالة معروفة)
+  void _savedSat() {
+    if (!_satAuto || satSel >= 0) return;
+    final v = ChListCache.satSel(_sn);
+    if (v != null && v >= 0 && _cur.any((c) => gmSatOf(c.id) == v)) setState(() => satSel = v);
+  }
+
+  void _autoSat(String pid) {
+    if (ChListCache.satSel(_sn) == -1) return; // اخترت «كل الأقمار» بإيدك
+    final s = gmSatOf(pid);
+    if (s == null) return;
+    if (satSel != s) satSel = s;
+  }
+
+  /// اختيارك إنت (بيتحفظ للريسيفر ده)
+  void _pickSat(int s) {
+    setState(() {
+      satSel = s;
+      _satAuto = false;
+    });
+    unawaited(ChListCache.setSat(_sn, s));
+    if (_sc.hasClients) _sc.jumpTo(0);
+    final pid = Rx.i.playing;
+    if (pid.isNotEmpty && (s < 0 || gmSatOf(pid) == s)) {
+      _jumpWant = true;
+      _jumpWantAt = DateTime.now().millisecondsSinceEpoch;
+      _tryJump();
+    }
+  }
+
+  /// كل فتحة لقايمة القنوات = محاولة واحدة نروح فيها للقناة الشغالة (وبنعيد مع كل صفحة توصل لحد ما تظهر)
+  void _armJump() {
+    _jumpWant = true;
+    _jumpWantAt = DateTime.now().millisecondsSinceEpoch;
+    _satAuto = true;
+    unawaited(_jumpPlaying(fresh: Rx.i.rxFresh));
+  }
+
+  void _tryJump() {
+    if (!mounted) return;
+    final pid = Rx.i.playing;
+    final i = pid.isEmpty ? -1 : _list(Rx.i).indexWhere((c) => c.id == pid);
+    final d = chOpenJump(want: _jumpWant, wantAt: _jumpWantAt, userAt: _chWatch.userAt, searching: q.trim().isNotEmpty, index: i);
+    if (d == 'cancel') {
+      _jumpWant = false;
+      AppLog.add('STB', 'القناة الشغالة: حرّكت القايمة بإيدك — مش هنطّ');
+      return;
+    }
+    if (d != 'go') return;
+    _jumpWant = false;
+    AppLog.add('STB', 'بروح للقناة الشغالة: صف ${i + 1}');
+    AppLog.flush(sync: true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) chJumpToRow(_sc, i == 0 ? _rowPlay : _row0, _rowPlay, i, guess: 46, count: _list(Rx.i).length);
+    });
+  }
+
+  /// افتح القايمة على القناة الشغالة: طلب 3 الأول، وبعده Playing/WillBePlayed في القايمة (لو متقرية دلوقتي)، وآخر حاجة آخر قناة التطبيق فتحها
+  Future<void> _jumpPlaying({bool fresh = false}) async {
+    final rx = Rx.i;
+    String? pid, src;
+    final cl = rx.client;
+    if (cl != null && cl.connected) {
+      try {
+        pid = await cl.playingId();
+        src = 'طلب 3';
+      } catch (_) {}
+    }
+    if ((pid == null || pid.isEmpty) && fresh && _cur.isNotEmpty) {
+      pid = chListPlaying(_cur);
+      src = 'Playing في القايمة';
+    }
+    if (pid == null || pid.isEmpty) {
+      pid = rx.playing.isNotEmpty ? rx.playing : Recent.all.firstOrNull?.id;
+      src = 'آخر قناة فتحها التطبيق';
+    }
+    if (!mounted || pid == null || pid.isEmpty) return;
+    final id = pid;
+    final ch = _cur.where((c) => c.id == id).firstOrNull;
+    AppLog.add('STB', 'القناة الشغالة: ${ch?.name ?? id} (من $src)');
+    final open = q.trim().isEmpty && filter < 3;
+    rx.playing = id;
+    _lastPlay = id;
+    setState(() {
+      if (ch != null && open && (filter == 1 || filter == 2)) filter = ch.radio ? 2 : 1;
+      if (_satAuto && q.trim().isEmpty) _autoSat(id);
+    });
+    if (satSel < 0) _savedSat();
+    kStbPlaying.value = id;
+    _tryJump();
+  }
+
+  bool _onListNote(ScrollNotification n) {
+    _chWatch.note(n);
+    if (n is ScrollStartNotification) _scrolling = true;
+    if (n is ScrollEndNotification) {
+      _scrolling = false;
+      if (_pending) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && !_scrolling && _pending) _sync();
+        });
+      }
+    }
+    return false;
   }
 
   static const _filters = ['الكل', 'تلفزيون', 'راديو', 'HD', 'مقفول', 'مفضلة'];
 
   List<StbChannel> _list(Rx rx) {
-    var l = rx.chans;
+    var l = _cur;
     if (satSel >= 0) l = [for (final c in l) if (gmSatOf(c.id) == satSel) c];
     switch (filter) {
       case 1:
@@ -5688,10 +5897,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
                       child: ChoiceChip(
                         label: const Text('كل الأقمار', style: TextStyle(fontSize: 11)),
                         selected: satSel < 0,
-                        onSelected: (_) {
-                          setState(() => satSel = -1);
-                          Store.p.setInt('ch_sat', -1);
-                        },
+                        onSelected: (_) => _pickSat(-1),
                       ),
                     ),
                     for (final st in _satOrder(rx))
@@ -5702,10 +5908,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
                           child: ChoiceChip(
                             label: Text('${_favs(rx).contains(st.index) ? '☆ ' : ''}${satDisplay(satNamesRead(rx.snKey), st)}', style: const TextStyle(fontSize: 11)),
                             selected: satSel == st.index,
-                            onSelected: (_) {
-                              setState(() => satSel = st.index);
-                              Store.p.setInt('ch_sat', st.index);
-                            },
+                            onSelected: (_) => _pickSat(st.index),
                           ),
                         ),
                       ),
@@ -5738,7 +5941,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
                       child: Padding(
                         padding: const EdgeInsets.all(24),
                         child: Text(
-                          rx.chans.isEmpty
+                          _cur.isEmpty
                               ? 'القايمة فاضية${rx.listNote.isEmpty ? '' : '\n${rx.listNote}'}'
                               : 'مفيش قناة بالفلتر ده',
                           textAlign: TextAlign.center,
@@ -5746,10 +5949,14 @@ class _ChannelsPageState extends State<ChannelsPage> {
                         ),
                       ),
                     )
-                  : ListView.builder(
-                      padding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
-                      itemCount: list.length,
-                      itemBuilder: (c, i) => _row(context, rx, list[i]),
+                  : NotificationListener<ScrollNotification>(
+                      onNotification: _onListNote,
+                      child: ListView.builder(
+                        controller: _sc,
+                        padding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+                        itemCount: list.length,
+                        itemBuilder: (c, i) => _row(context, rx, list[i], i),
+                      ),
                     ),
             ),
           ],
@@ -5758,9 +5965,10 @@ class _ChannelsPageState extends State<ChannelsPage> {
     );
   }
 
-  Widget _row(BuildContext context, Rx rx, StbChannel ch) {
+  Widget _row(BuildContext context, Rx rx, StbChannel ch, [int i = -1]) {
     final on = ch.id == rx.playing;
     return Padding(
+      key: on ? _rowPlay : (i == 0 ? _row0 : null),
       padding: const EdgeInsets.only(bottom: 5),
       child: Material(
         color: on ? kGold.withValues(alpha: 0.13) : kSurface,
@@ -7335,6 +7543,287 @@ class CdxDraft {
   }
 }
 
+// ================= GX CDX — قراية وكتابة كاملة (v4) =================
+// اتفك من ملف أحمد (GXDatabaseV66.05، 757 تلفزيون + 270 راديو) ومن ملف .sdx بتاع GX
+// اللي هو نفس الداتابيز بس JSON (نفس أسامي الحقول). التخطيط (كل الأرقام little-endian):
+//   الهيدر 64 بايت: "CDX\0" + اسم الداتابيز (لحد 26) + u16@26 = 24 + u32@28 uiOriginalSize (= طول المفكوك + 24)
+//   u16@32 أقمار، @34 ترددات، @36 تلفزيون، @38 راديو، @40 طول سجل القمر (28)، @42 أقصى سجل تردد،
+//   @44 أقصى سجل قناة، @46 طول بلوك الريسيفر (box)، @48 طول سجل آخر قناة اتشافت، @50 عدد المفضلات،
+//   @52 طول المفضلة، @54 نسخة الداتابيز (6605 = V66.05)، u32@56 طول الجزء المضغوط، u32@60 CRC (صفر).
+//   المفكوك: [الأقمار: 28 بايت لكل قمر] [الترددات: 12 بايت + أسامي الشبكة] [القنوات: 55 55 00 00 + سجل]
+//            [box] [آخر قناة اتشافت (رقم الخدمة + رقم التردد)] [المفضلات: كل واحدة سجلات (رقم الخدمة + رقم التردد)]
+//   سجل القناة: @0 طول الاسم بعلامة الترميز، @1 عدد الأصوات، @2 عدد الترجمات، @4 Video، @6 PCR، @8 PMT،
+//              @10 TTX، @12 رقم الخدمة (SID)، @14 رقم التردد، @20..23 خانات (0x80 في @20 = راديو)، @26 المفضلة،
+//              @38 الاسم (علامة + حروف) متكمل لحد مضاعف 4، وبعده 8 بايت لكل صوت و8 لكل ترجمة.
+//   التردد: aa aa، u16 أطوال أسامي الشبكة (4 بت لكل اسم)، u16 التردد، u16 SR، u16 خانات
+//          (بت 2..4 = عدد الأسامي، بت 5 = الاستقطاب V)، u16 (رقم التردد << 4).
+// القنوات والمفضلات وآخر قناة كلهم بيشاوروا على القناة برقم الخدمة + رقم التردد (مش بمكانها)،
+// فالترتيب = ترتيب السجلات بس، وتغيير الترتيب مبيلمسش أي حاجة تانية.
+
+class CdxBinSat {
+  final int off;
+  int tag;
+  String name;
+  int angle;
+  final bool west;
+  final int low, high;
+  CdxBinSat(this.off, this.tag, this.name, this.angle, this.west, this.low, this.high);
+}
+
+class CdxBinTp {
+  final int off, len, id;
+  final int sat; // رقم القمر (آخر 4 بت من الرقم) — -1 لو مش منطقي
+  int freq, sr;
+  bool v;
+  CdxBinTp(this.off, this.len, this.id, this.sat, this.freq, this.sr, this.v);
+}
+
+class CdxBinCh {
+  final int k; // مكانه الأصلي
+  final Uint8List rec; // السجل من غير 55 55 00 00
+  final bool radio;
+  final int sid, tp, tag;
+  final String name;
+  CdxBinCh(this.k, this.rec, this.radio, this.sid, this.tp, this.tag, this.name);
+}
+
+const Color kCdxWarn = Color(0xFFFFB547);
+
+/// تحذير ملف CDX: التعديلات كاملة بس لسه ماتجربتش على الريسيفر
+const String kCdxUntested = 'ملف GX CDX: كل التعديلات بقت شغالة (الترتيب، أسامي القنوات، أسامي الأقمار وزاويتها والـLNB، تردد/SR/استقطاب الترددات، والمقارنة والنسخ من ملف تاني) '
+    'بس لسه ماتجربتش على ريسيفر حقيقي. الأصل مبيتغيرش، والتعديل بيتحفظ نسخة جديدة. خلي الملف الأصلي معاك على الفلاشة علشان ترجعه لو حاجة باظت.';
+
+const String kCdxNoDelete = 'المسح في ملف CDX مقفول لحد دلوقتي: القنوات متسجلة كمان في المفضلات وقايمة آخر القنوات اللي اتشافت جوه الملف (برقم الخدمة + التردد)، '
+    'ومن ملف واحد مقدرش أتأكد إن شيلها من هناك مش هيبوظ الملف على الريسيفر. امسح من الريسيفر نفسه.';
+
+const String kCdxNoFlags = 'القفل/التخطي/الإخفاء في ملف CDX مقفولين: كل القنوات في ملفك من غير قفل أو تخطي، فمش عارف مكان الخانات دي في السجل بالظبط.';
+
+const String kCdxNoStructAdd = 'إضافة/مسح/نقل الأقمار والترددات في ملف CDX مقفولة: القنوات والمفضلات مربوطة برقم التردد، ومن ملف بقمر واحد مقدرش أتأكد من الترقيم. '
+    'تقدر تغيّر اسم القمر وزاويته والـLNB، وتردد/SR/استقطاب أي تردد.';
+
+/// أقصى طول للاسم بالبايت (من غير علامة الترميز). أطول اسم في الملف 25 + علامة.
+const int kCdxNameMax = 25;
+
+/// أقصى طول لاسم القمر: الحقل 12 بايت (علامة + حروف + صفر في الآخر).
+const int kCdxSatNameMax = 10;
+
+class CdxBin {
+  final Uint8List file;
+  final Uint8List pay;
+  final String ver;
+  final int sizeAdj;
+  final List<CdxBinSat> sats;
+  final List<CdxBinTp> tps;
+  final List<CdxBinCh> chans;
+  final int tpStart, recStart, trailStart;
+  final int tvN, radN;
+  /// (SID, رقم التردد) للقنوات اللي في أي مفضلة — null لو بلوك المفضلات مش مفهوم
+  final Set<int>? favRefs;
+  /// رقم القمر لكل تردد معروف؟ (ملف بقمر واحد = أكيد)
+  final bool tpSatKnown;
+
+  CdxBin._(this.file, this.pay, this.ver, this.sizeAdj, this.sats, this.tps, this.chans, this.tpStart, this.recStart,
+      this.trailStart, this.tvN, this.radN, this.favRefs, this.tpSatKnown);
+
+  static int _u16(Uint8List b, int o) => b[o] | (b[o + 1] << 8);
+  static int _u32(Uint8List b, int o) => b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24);
+  static int u32(Uint8List b, int o) => _u32(b, o);
+  static void _w16(Uint8List b, int o, int v) {
+    b[o] = v & 0xFF;
+    b[o + 1] = (v >> 8) & 0xFF;
+  }
+
+  static void _w32(Uint8List b, int o, int v) {
+    for (var i = 0; i < 4; i++) {
+      b[o + i] = (v >> (8 * i)) & 0xFF;
+    }
+  }
+
+  static int favKey(int sid, int tp) => (tp << 16) | sid;
+
+  static bool looksLike(Uint8List b) => b.length >= 4 && b[0] == 0x43 && b[1] == 0x44 && b[2] == 0x58 && b[3] == 0;
+
+  /// بيفك الملف. بيرجع (الملف، null) أو (null، السبب بالعربي).
+  static (CdxBin?, String?) decode(Uint8List b) {
+    if (b.length < 80 || !looksLike(b)) return (null, 'مش ملف GX CDX');
+    var vEnd = 4;
+    while (vEnd < 26 && b[vEnd] != 0) {
+      vEnd++;
+    }
+    final ver = String.fromCharCodes(b.sublist(4, vEnd));
+    if (!ver.startsWith('GXDatabaseV')) return (null, 'النسخة «$ver» مش معروفة');
+    if (_u32(b, 56) != b.length - 64) return (null, 'حجم الجزء المضغوط في الهيدر مش مطابق للملف');
+    Uint8List pay;
+    try {
+      pay = Uint8List.fromList(dio.ZLibDecoder().convert(b.sublist(64)));
+    } catch (_) {
+      return (null, 'الجزء المضغوط مش سليم');
+    }
+    final adj = _u32(b, 28) - pay.length;
+    if (adj != _u16(b, 26) && adj != 0) return (null, 'حجم البيانات في الهيدر مش مطابق للمفكوك');
+    final satN = _u16(b, 32), tpN = _u16(b, 34), tvN = _u16(b, 36), radN = _u16(b, 38), satSz = _u16(b, 40);
+    if (satSz != 28) return (null, 'حجم سجل القمر $satSz مش 28 — تخطيط مختلف');
+    if (satN < 1 || satN * 28 > pay.length) return (null, 'عدد الأقمار مش منطقي');
+    // الأقمار
+    final sats = <CdxBinSat>[];
+    for (var i = 0; i < satN; i++) {
+      final o = i * 28;
+      final tag = pay[o];
+      var j = o + 1;
+      while (j < o + 12 && pay[j] != 0) {
+        j++;
+      }
+      if (j >= o + 12) return (null, 'اسم القمر ${i + 1} مش مقفول جوه حقله');
+      sats.add(CdxBinSat(o, tag, cdxDecode(pay.sublist(o + 1, j), tag == 6 ? 6 : 1), _u16(pay, o + 20), (_u16(pay, o + 22) & 2) != 0, _u16(pay, o + 16), _u16(pay, o + 18)));
+    }
+    // الترددات
+    final tps = <CdxBinTp>[];
+    var pos = satN * 28;
+    final tpStart = pos;
+    for (var k = 0; k < tpN; k++) {
+      if (pos + 12 > pay.length || pay[pos] != 0xAA || pay[pos + 1] != 0xAA) return (null, 'التردد رقم ${k + 1} مش في مكانه');
+      final lens = _u16(pay, pos + 2), fl = _u16(pay, pos + 8);
+      final nn = (fl >> 2) & 7;
+      var l = 12;
+      for (var i = 0; i < nn; i++) {
+        l += (((lens >> (4 * i)) & 15) + 3) & ~3;
+      }
+      final v10 = _u16(pay, pos + 10);
+      tps.add(CdxBinTp(pos, l, v10 >> 4, (v10 & 15) < satN ? (v10 & 15) : -1, _u16(pay, pos + 4), _u16(pay, pos + 6), (fl & 0x20) != 0));
+      pos += l;
+    }
+    final ids = <int>{for (final t in tps) t.id};
+    if (ids.length != tps.length) return (null, 'في ترددين بنفس الرقم');
+    // القنوات
+    final recStart = pos;
+    final chans = <CdxBinCh>[];
+    for (var k = 0; k < tvN + radN; k++) {
+      if (pos + 4 + 38 > pay.length || pay[pos] != 0x55 || pay[pos + 1] != 0x55 || pay[pos + 2] != 0 || pay[pos + 3] != 0) {
+        return (null, 'سجل القناة رقم ${k + 1} مش في مكانه');
+      }
+      final s = pos + 4;
+      final nl = pay[s];
+      final len = 38 + ((nl + 3) & ~3) + 8 * (pay[s + 1] + pay[s + 2]);
+      if (nl < 1 || s + len > pay.length) return (null, 'سجل القناة رقم ${k + 1} مقطوع');
+      final rec = Uint8List.fromList(pay.sublist(s, s + len));
+      final radio = (rec[20] & 0x80) != 0;
+      if (radio != (k >= tvN)) return (null, 'القنوات والراديو مش مترتبين زي ما الهيدر بيقول');
+      final tag = rec[38];
+      if (tag != 1 && tag != 6) return (null, 'ترميز اسم القناة رقم ${k + 1} مش معروف ($tag)');
+      var e = 39;
+      while (e < 38 + nl && rec[e] != 0) {
+        e++;
+      }
+      final tp = _u16(rec, 14);
+      if (!ids.contains(tp)) return (null, 'القناة رقم ${k + 1} مش مربوطة بتردد موجود');
+      chans.add(CdxBinCh(k, rec, radio, _u16(rec, 12), tp, tag, cdxDecode(rec.sublist(39, e), tag)));
+      pos = s + len;
+    }
+    final trail = pos;
+    // المفضلات
+    Set<int>? fav;
+    final boxL = _u16(b, 46), watchL = _u16(b, 48), favN = _u16(b, 50), favL = _u16(b, 52);
+    if (boxL > 0 && watchL == 8 && favL > 8 && favL % 8 == 0 && trail + boxL + watchL + favN * favL == pay.length) {
+      fav = <int>{};
+      for (var i = 0; i < favN; i++) {
+        final base = trail + boxL + watchL + i * favL;
+        for (var o = 0; o + 8 <= favL; o += 8) {
+          final sid = _u16(pay, base + o), tp = _u16(pay, base + o + 2);
+          if (sid == 0xFFFF || (sid == 0 && tp == 0)) continue;
+          if (ids.contains(tp)) fav.add(favKey(sid, tp));
+        }
+      }
+    }
+    return (CdxBin._(b, pay, ver, adj, sats, tps, chans, tpStart, recStart, trail, tvN, radN, fav, satN == 1), null);
+  }
+
+  /// ترميز اسم: إنجليزي/لاتيني → علامة 1، فيه عربي → علامة 6 (CP1256). null لو فيه حرف مش متاح.
+  static (int, List<int>)? encodeName(String s) {
+    final latin = s.codeUnits.every((c) => c <= 0xFF);
+    if (latin) {
+      final b = cdxEncode(s, 1);
+      if (b != null) return (1, b);
+    }
+    final b = cdxEncode(s, 6);
+    return b == null ? null : (6, b);
+  }
+
+  /// سجل قناة باسم جديد (الطول بيتغير، والباقي زي ما هو بالظبط)
+  static Uint8List recWithName(Uint8List rec, String name) {
+    final en = encodeName(name);
+    if (en == null) throw ArgumentError('الاسم فيه حرف مش متاح');
+    final (tag, bytes) = en;
+    final oldF = (rec[0] + 3) & ~3;
+    final nl = bytes.length + 1;
+    final newF = (nl + 3) & ~3;
+    final out = Uint8List(rec.length - oldF + newF);
+    out.setRange(0, 38, rec);
+    out[0] = nl;
+    out[38] = tag;
+    out.setRange(39, 39 + bytes.length, bytes);
+    out.setRange(38 + newF, out.length, rec, 38 + oldF);
+    return out;
+  }
+
+  /// بيكتب الملف من جديد. order = القنوات بالترتيب الجديد (التلفزيون الأول وبعده الراديو)،
+  /// names: اسم جديد لقناة (بمكانها الأصلي k)، satNames/satAngles: بمكان القمر، tpEdits: بمكان التردد.
+  Uint8List encode({
+    required List<int> order,
+    Map<int, String> names = const {},
+    Map<int, String> satNames = const {},
+    Map<int, int> satAngles = const {},
+    Map<int, (int, int)> satLnb = const {},
+    Map<int, (int, int, bool)> tpEdits = const {},
+  }) {
+    final head = Uint8List.fromList(pay.sublist(0, recStart));
+    satNames.forEach((i, n) {
+      final s = sats[i];
+      final en = encodeName(n);
+      if (en == null || en.$2.length > kCdxSatNameMax) throw ArgumentError('اسم القمر مش مناسب');
+      head.fillRange(s.off, s.off + 12, 0);
+      head[s.off] = en.$1;
+      head.setRange(s.off + 1, s.off + 1 + en.$2.length, en.$2);
+    });
+    satAngles.forEach((i, a) => _w16(head, sats[i].off + 20, a));
+    satLnb.forEach((i, l) {
+      _w16(head, sats[i].off + 16, l.$1);
+      _w16(head, sats[i].off + 18, l.$2);
+    });
+    tpEdits.forEach((i, e) {
+      final t = tps[i];
+      _w16(head, t.off + 4, e.$1);
+      _w16(head, t.off + 6, e.$2);
+      final fl = _u16(head, t.off + 8);
+      _w16(head, t.off + 8, e.$3 ? (fl | 0x20) : (fl & ~0x20));
+    });
+    final bb = <int>[...head];
+    var tv = 0, rad = 0;
+    for (final k in order) {
+      final c = chans[k];
+      if (c.radio) {
+        rad++;
+      } else {
+        if (rad > 0) throw StateError('قناة تلفزيون بعد الراديو');
+        tv++;
+      }
+      bb.addAll(const [0x55, 0x55, 0, 0]);
+      final n = names[k];
+      bb.addAll(n == null ? c.rec : recWithName(c.rec, n));
+    }
+    bb.addAll(Uint8List.sublistView(pay, trailStart));
+    final np = Uint8List.fromList(bb);
+    final comp = Uint8List.fromList(dio.ZLibEncoder(level: 6).convert(np));
+    final out = Uint8List(64 + comp.length);
+    out.setRange(0, 64, file);
+    _w32(out, 28, np.length + sizeAdj);
+    _w16(out, 36, tv);
+    _w16(out, 38, rad);
+    _w32(out, 56, comp.length);
+    out.setRange(64, out.length, comp);
+    return out;
+  }
+}
+
 class BinLayout {
   final int satSz, tpSz, rec, radRec, pre;
   const BinLayout(this.satSz, this.tpSz, this.rec, this.radRec, this.pre);
@@ -8396,8 +8885,15 @@ class _EditorPageState extends State<EditorPage> {
       ));
       return;
     }
-    // ملف GX CDX: بيتفك ويتعرض في نفس المحرر، بتعديل الاسم بس.
+    // ملف GX CDX: بيتفك كله ويتفتح في محرر ملفات القنوات (ترتيب، أسامي، أقمار، ترددات، مقارنة ونسخ).
     final cx = CdxFile.open(bytes);
+    if (CdxBin.decode(bytes).$1 != null) {
+      if (!mounted) return;
+      await Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) => ChFileScreen(initialBytes: bytes, initialName: name),
+      ));
+      return;
+    }
     if (cx.file != null) {
       setState(() {
         _cdx = CdxDraft(bytes, cx.file!, name);
@@ -10529,9 +11025,9 @@ class ChFDoc {
   List<ChFProg> listOf(bool r) => r ? radio : tv;
 
   void _parse() {
-    if (orig.length >= 4 && orig[0] == 0x43 && orig[1] == 0x44 && orig[2] == 0x58 && orig[3] == 0) {
+    if (CdxBin.looksLike(orig)) {
       fmt = 'cdx';
-      readOnly = 'النوع ده مش مدعوم في النسخة دي (CDX — ملف GX مضغوط).';
+      _parseCdx();
       return;
     }
     final List<(int, int)> parts;
@@ -10589,6 +11085,142 @@ class ChFDoc {
   }
 
   void _ro(String why) => readOnly ??= why;
+
+  // ---------------- GX CDX (بايناري مضغوط) ----------------
+  // كل سجل في الملف بيتحول لأوبجكت شبه sdx (نفس أسامي الحقول) علشان كل أدوات المحرر والمقارنة
+  // تشتغل عليه زي ما هي، ووقت الحفظ بنكتب البايتات الأصلية من جديد بالترتيب/الأسامي الجديدة بس.
+  CdxBin? cdx;
+  final Map<ChFObj, int> _cdxK = {}; // الأوبجكت → مكانه الأصلي في الملف (قناة/قمر/تردد)
+  bool get _sx => fmt == 'sdx' || fmt == 'cdx';
+
+  static ChFObj _cdxObj(String key, Map<String, dynamic> body) {
+    final data = <String, dynamic>{key: body};
+    return ChFObj(Uint8List(0), Uint8List(0), key, data, null);
+  }
+
+  void _parseCdx() {
+    final (x, err) = CdxBin.decode(orig);
+    if (x == null) {
+      readOnly = 'ملف CDX ده مقدرتش أقراه كله ($err) — فتحته قراءة بس';
+      return;
+    }
+    cdx = x;
+    version = x.ver;
+    maxName = kCdxNameMax;
+    noDelete = kCdxNoDelete;
+    for (var i = 0; i < x.sats.length; i++) {
+      final t = x.sats[i];
+      final o = _cdxObj('satellite_object_$i', {
+        'SatName': t.name,
+        'SatAngle': t.angle,
+        'LowLnbFreq': t.low,
+        'HighLnbFreq': t.high,
+        'uiSet': {
+          'uiBit': {'SatDir': t.west ? 1 : 0}
+        },
+      });
+      sats.add(o);
+      objs.add(o);
+      _cdxK[o] = i;
+    }
+    for (var k = 0; k < x.tps.length; k++) {
+      final t = x.tps[k];
+      final o = _cdxObj('transponder_object_$k', {
+        'Freq': t.freq,
+        'SR': t.sr,
+        'stFlag': {'POL': t.v ? 1 : 0, 'FEC': 0, 'SatIndex': t.sat, 'TPIndex': k},
+      });
+      tps.add(o);
+      objs.add(o);
+      _cdxK[o] = k;
+    }
+    final satOfId = {for (final t in x.tps) t.id: t.sat < 0 ? 0 : t.sat};
+    var nt = 0, nr = 0;
+    for (final c in x.chans) {
+      final id = '${satOfId[c.tp]!.toString().padLeft(4, '0')}${c.tp.toString().padLeft(5, '0')}${c.sid.toString().padLeft(5, '0')}';
+      final o = _cdxObj(c.radio ? 'program_radio_object_${nr++}' : 'program_tv_object_${nt++}', {
+        'ServiceName': c.name,
+        'ucNameLen': c.rec[0],
+        'stProgNo': {
+          'ServiceID': id,
+          'unShort': {'sLo16': c.sid, 'sHi16': c.tp}
+        },
+      });
+      objs.add(o);
+      _progKind[o] = c.radio;
+      _cdxK[o] = c.k;
+      (c.radio ? radio : tv).add(ChFProg(o, c.radio, _uid++));
+    }
+    final seen = <String>{};
+    for (final p in [...tv, ...radio]) {
+      final id = _baseId(p);
+      if (!seen.add(id)) _dupIds.add(id);
+    }
+    _linkStruct();
+  }
+
+  void _linkCdx() {
+    final x = cdx!;
+    final byId = <int, ChFObj>{};
+    for (var k = 0; k < tps.length; k++) {
+      final si = x.tps[k].sat;
+      if (si < 0 || si >= sats.length) {
+        noStruct = 'مش عارف كل تردد تبع أنهي قمر في الملف ده';
+        return;
+      }
+      _tpOwner[tps[k]] = sats[si];
+      byId[x.tps[k].id] = tps[k];
+    }
+    for (final p in [...tv, ...radio]) {
+      final c = x.chans[_cdxK[p.o]!];
+      _progTp[p.o] = byId[c.tp]!;
+      _progSid[p.o] = c.sid;
+    }
+    _linked = true;
+    maxSats = sats.length;
+    maxTps = tps.length;
+    maxSatName = kCdxSatNameMax;
+    for (final s in sats) {
+      _structKind[s] = 's';
+    }
+    for (final t in tps) {
+      _structKind[t] = 't';
+    }
+    noStruct = null;
+  }
+
+  /// الحفظ: نفس البايتات الأصلية، بس بالترتيب الجديد + الأسامي/الأقمار/الترددات اللي اتغيرت
+  Uint8List _buildCdx() {
+    final x = cdx!;
+    final all = [...tv, ...radio];
+    final order = [for (final p in all) _cdxK[p.o]!];
+    final names = <int, String>{};
+    for (final p in all) {
+      final k = _cdxK[p.o]!;
+      final n = nameOf(p);
+      if (n != x.chans[k].name) names[k] = n;
+    }
+    final sn = <int, String>{}, sa = <int, int>{};
+    final sl = <int, (int, int)>{};
+    for (final o in sats) {
+      final i = _cdxK[o]!, b = o.body!, t = x.sats[i];
+      if (b['SatName'] != t.name) sn[i] = '${b['SatName']}';
+      if (b['SatAngle'] != t.angle) sa[i] = b['SatAngle'] as int;
+      if (b['LowLnbFreq'] != t.low || b['HighLnbFreq'] != t.high) sl[i] = (b['LowLnbFreq'] as int, b['HighLnbFreq'] as int);
+    }
+    final te = <int, (int, int, bool)>{};
+    for (final o in tps) {
+      final k = _cdxK[o]!, b = o.body!, t = x.tps[k];
+      final v = (b['stFlag'] as Map)['POL'] == 1;
+      if (b['Freq'] != t.freq || b['SR'] != t.sr || v != t.v) te[k] = (b['Freq'] as int, b['SR'] as int, v);
+    }
+    var same = names.isEmpty && sn.isEmpty && sa.isEmpty && sl.isEmpty && te.isEmpty;
+    for (var i = 0; same && i < order.length; i++) {
+      if (order[i] != i) same = false;
+    }
+    if (same && order.length == x.chans.length) return Uint8List.fromList(orig);
+    return x.encode(order: order, names: names, satNames: sn, satAngles: sa, satLnb: sl, tpEdits: te);
+  }
 
   bool _blocks(bool Function(ChFObj) isTv, bool Function(ChFObj) isRadio) {
     // القنوات لازم تكون ورا بعض (التلفزيون بلوك والراديو بلوك)
@@ -10704,7 +11336,7 @@ class ChFDoc {
 
   String _baseId(ChFProg p) {
     final b = p.o.body ?? const {};
-    if (fmt == 'sdx') {
+    if (_sx) {
       final s = b['stProgNo'];
       return s is Map ? '${s['ServiceID'] ?? ''}' : '';
     }
@@ -10747,7 +11379,7 @@ class ChFDoc {
     final out = <StbSat>[];
     for (var i = 0; i < sats.length; i++) {
       final b = sats[i].body ?? const {};
-      if (fmt == 'sdx') {
+      if (_sx) {
         final bits = (b['uiSet'] is Map) ? (b['uiSet'] as Map)['uiBit'] : null;
         out.add(StbSat(i, '${b['SatName'] ?? 'قمر ${i + 1}'}', b['SatAngle'] is int ? b['SatAngle'] as int : 0, bits is Map && bits['SatDir'] is int ? bits['SatDir'] as int : 0));
       } else {
@@ -10770,7 +11402,14 @@ class ChFDoc {
     if (name.isEmpty) return 'الاسم فاضي';
     final b = p.o.data == null ? null : p.o.body;
     if (b == null) return 'القناة دي اسمها فيه حروف مكسورة — سبتها زي ما هي';
-    if (fmt == 'sdx') {
+    if (fmt == 'cdx') {
+      final en = CdxBin.encodeName(name);
+      if (en == null) return 'الاسم فيه حرف الملف مش بيعرفه (إنجليزي أو عربي بس)';
+      if (en.$2.length > kCdxNameMax) return 'الاسم أطول من اللي الملف بيقبله (${en.$2.length} من $kCdxNameMax)';
+      if (b['ServiceName'] == name) return null;
+      b['ServiceName'] = name;
+      b['ucNameLen'] = en.$2.length + 1;
+    } else if (fmt == 'sdx') {
       final l = chfNameLen(name);
       if (l > maxName) return 'الاسم أطول من اللي الريسيفر بيقبله ($l من $maxName)';
       if (b['ServiceName'] == name) return null;
@@ -10814,6 +11453,7 @@ class ChFDoc {
   /// قفل/تخطي/إخفاء — بيغيّر uiBit وuiStatus مع بعض (sdx) أو المفتاح نفسه (chl)
   String? setFlag(ChFProg p, String k, bool on) {
     _need();
+    if (fmt == 'cdx') return kCdxNoFlags;
     final b = p.o.data == null ? null : p.o.body;
     if (b == null) return 'القناة دي مينفعش تتعدل';
     if (fmt == 'chl') {
@@ -10891,7 +11531,12 @@ class ChFDoc {
   }
 
   void _linkStruct() {
-    if (readOnly != null || (fmt != 'sdx' && fmt != 'chl')) return;
+    if (readOnly != null) return;
+    if (fmt == 'cdx') {
+      _linkCdx();
+      return;
+    }
+    if (fmt != 'sdx' && fmt != 'chl') return;
     String? why;
     void no(String w) => why ??= w;
     bool contiguous(List<ChFObj> l) {
@@ -11053,7 +11698,7 @@ class ChFDoc {
 
   ChFSat satInfo(ChFObj s) {
     final b = s.body ?? const {};
-    if (fmt == 'sdx') {
+    if (_sx) {
       final bits = _bitsOf(b);
       return ChFSat('${b['SatName'] ?? ''}', b['SatAngle'] is int ? b['SatAngle'] as int : 0, bits?['SatDir'] == 1, b['LowLnbFreq'] is int ? b['LowLnbFreq'] as int : null, b['HighLnbFreq'] is int ? b['HighLnbFreq'] as int : null);
     }
@@ -11064,7 +11709,7 @@ class ChFDoc {
   ChFTp tpInfo(ChFObj t) {
     final b = t.body ?? const {};
     final f = b['Freq'] is int ? b['Freq'] as int : 0, sr = b['SR'] is int ? b['SR'] as int : 0;
-    if (fmt == 'sdx') {
+    if (_sx) {
       final fl = b['stFlag'] is Map ? b['stFlag'] as Map : const {};
       final fec = fl['FEC'];
       return ChFTp(f, sr, fl['POL'] == 1 ? 'V' : 'H', fec == 0 || fec == null ? 'auto' : '$fec');
@@ -11084,6 +11729,11 @@ class ChFDoc {
 
   String? _satNameErr(String name) {
     if (name.isEmpty) return 'الاسم فاضي';
+    if (fmt == 'cdx') {
+      final en = CdxBin.encodeName(name);
+      if (en == null) return 'الاسم فيه حرف الملف مش بيعرفه (إنجليزي أو عربي بس)';
+      if (en.$2.length > kCdxSatNameMax) return 'اسم القمر في ملف CDX أقصاه $kCdxSatNameMax حروف (حقله 12 بايت)';
+    }
     if (name.runes.any((c) => c < 32 || c == 127)) return 'الاسم فيه رموز مخفية';
     if (utf8.encode(name).length > satNameHardMax) return 'الاسم طويل أوي (أقصى حاجة $satNameHardMax بايت)';
     return null;
@@ -11151,8 +11801,9 @@ class ChFDoc {
     for (final v in [low, high]) {
       if (v != null && (v < 0 || v > 30000)) return 'قيمة الـLNB مش مظبوطة';
     }
+    if (fmt == 'cdx' && west != null && west != cur.west) return 'غرب/شرق في ملف CDX مش متأكد من مكانه — غيّر الاسم والزاوية بس';
     var ch = false;
-    if (fmt == 'sdx') {
+    if (_sx) {
       if (west != null && west != cur.west) {
         final e = _setPacked(b, 'SatDir', 18, 1, west ? 1 : 0);
         if (e != null) return e;
@@ -11217,6 +11868,7 @@ class ChFDoc {
   }
 
   String? satMove(int from, int to) {
+    if (fmt == 'cdx') return kCdxNoStructAdd;
     final e0 = _structNeed();
     if (e0 != null) return e0;
     if (from < 0 || from >= sats.length || to < 0 || to >= sats.length || from == to) return null;
@@ -11234,6 +11886,7 @@ class ChFDoc {
 
   /// مسح القمر بتردداته وقنواته
   String? satDelete(ChFObj s) {
+    if (fmt == 'cdx') return kCdxNoStructAdd;
     final e0 = _structNeed();
     if (e0 != null) return e0;
     if (noDelete != null) return noDelete;
@@ -11251,6 +11904,7 @@ class ChFDoc {
 
   /// قمر جديد على نفس شكل قمر موجود (من غير موتور ولا DiSEqC)، بيتضاف في الآخر
   String? satAdd(String name, int angle, bool west, {int? low, int? high}) {
+    if (fmt == 'cdx') return kCdxNoStructAdd;
     final e0 = _structNeed();
     if (e0 != null) return e0;
     if (sats.length >= maxSats) return 'الريسيفر بياخد $maxSats قمر بس';
@@ -11329,7 +11983,7 @@ class ChFDoc {
       b['SR'] = sr;
       ch = true;
     }
-    if (fmt == 'sdx') {
+    if (_sx) {
       final f = b['stFlag'] as Map;
       final v = pol == 'V' ? 1 : 0;
       if (f['POL'] != v) {
@@ -11349,6 +12003,7 @@ class ChFDoc {
 
   /// تردد جديد على القمر (بنفس شكل تردد موجود، FEC أوتو)
   String? tpAdd(ChFObj s, int freq, int sr, String pol) {
+    if (fmt == 'cdx') return kCdxNoStructAdd;
     final e0 = _structNeed();
     if (e0 != null) return e0;
     if (!sats.contains(s)) return 'القمر مش لاقيه';
@@ -11405,6 +12060,7 @@ class ChFDoc {
 
   /// مسح ترددات بقنواتها
   String? tpDelete(Iterable<ChFObj> list) {
+    if (fmt == 'cdx') return kCdxNoStructAdd;
     final e0 = _structNeed();
     if (e0 != null) return e0;
     if (noDelete != null) return noDelete;
@@ -11602,6 +12258,7 @@ class ChFDoc {
 
   Uint8List build() {
     _need();
+    if (fmt == 'cdx') return _buildCdx();
     // sdx: آخر قناة اتشافت على كل قمر (sSaveCurSatPlayTVIndex) = مكان في القايمة → يمشي مع القناة
     if (fmt == 'sdx') _fixSatIndexes();
     if (fmt == 'chl') _fixChl();
@@ -12014,14 +12671,23 @@ class ChFCompare {
       ChFProg? hit;
       if (c != null) {
         final pa = byPlace ? a.placeOf(p) : null;
+        // لو في أكتر من مرشح (نفس رقم الخدمة مكرر على نفس التردد تقريبًا): الأقرب في التردد، وبعدين نفس الاسم
+        var best = 1 << 30;
+        final na = a.nameOf(p).trim();
         for (final q in c) {
           if (used.contains(q)) continue;
+          var sc = 0;
           if (pa != null) {
             final pb = b.placeOf(q)!;
             if ((pa.$1 - pb.$1).abs() > 3 || (pa.$2 - pb.$2).abs() > 3) continue;
+            sc = (pa.$2 - pb.$2).abs() * 2;
           }
-          hit = q;
-          break;
+          if (b.nameOf(q).trim() != na) sc += 1;
+          if (sc < best) {
+            best = sc;
+            hit = q;
+            if (sc == 0) break;
+          }
         }
       }
       if (hit != null) {
@@ -12031,10 +12697,34 @@ class ChFCompare {
         onlyA.add(p);
       }
     }
+    // CDX: اللي مالقيناهوش بالمكان (رقم الخدمة + التردد/الاستقطاب) بندوّر عليه بالاسم —
+    // بس لو الاسم مش متكرر في الملفين ونفس النوع (تلفزيون/راديو).
+    if (a.fmt == 'cdx' || b.fmt == 'cdx') {
+      String nk(ChFDoc d, ChFProg p) => '${p.radio ? 'R' : 'T'}|${chKey(d.nameOf(p))}';
+      final cb = <String, List<ChFProg>>{};
+      for (final q in [...b.tv, ...b.radio]) {
+        if (!used.contains(q)) cb.putIfAbsent(nk(b, q), () => []).add(q);
+      }
+      final ca = <String, List<ChFProg>>{};
+      for (final p in onlyA) {
+        ca.putIfAbsent(nk(a, p), () => []).add(p);
+      }
+      for (final e in ca.entries) {
+        final qs = cb[e.key];
+        if (e.key.length <= 2 || e.value.length != 1 || qs == null || qs.length != 1) continue;
+        match[e.value.first] = qs.first;
+        used.add(qs.first);
+        onlyA.remove(e.value.first);
+        byName++;
+      }
+    }
     for (final q in [...b.tv, ...b.radio]) {
       if (!used.contains(q)) onlyB.add(q);
     }
   }
+
+  /// كام قناة اتطابقت بالاسم بس (CDX)
+  int byName = 0;
 
   List<(ChFProg, ChFProg)> nameDiff() => [
         for (final e in match.entries)
@@ -12231,7 +12921,7 @@ Future<(String, int, bool, int?, int?)?> chfSatDialog(BuildContext context, ChFD
   final a = TextEditingController(text: init == null ? '' : (init.angle / 10).toStringAsFixed(1));
   final lo = TextEditingController(text: '${init?.low ?? 9750}'), hi = TextEditingController(text: '${init?.high ?? 10600}');
   var west = init?.west ?? false;
-  final lnb = d.fmt == 'sdx';
+  final lnb = d.fmt == 'sdx' || d.fmt == 'cdx';
   final ok = await showDialog<bool>(
     context: context,
     builder: (c) => StatefulBuilder(
@@ -12245,7 +12935,7 @@ Future<(String, int, bool, int?, int?)?> chfSatDialog(BuildContext context, ChFD
                 controller: n,
                 autofocus: init == null,
                 onChanged: (_) => set(() {}),
-                decoration: InputDecoration(labelText: 'الاسم', helperText: d.fmt == 'sdx' ? 'الأفضل إنجليزي ولحد ${d.maxSatName} حرف' : null, border: const OutlineInputBorder(), isDense: true),
+                decoration: InputDecoration(labelText: 'الاسم', helperText: d.fmt == 'cdx' ? 'لحد ${d.maxSatName} حروف (إنجليزي أو عربي)' : d.fmt == 'sdx' ? 'الأفضل إنجليزي ولحد ${d.maxSatName} حرف' : null, border: const OutlineInputBorder(), isDense: true),
               ),
             ),
             if (d.satNameWarn(n.text) != null)
@@ -12741,7 +13431,7 @@ class _ChFComparePageState extends State<ChFComparePage> {
 
   void _set(ChFDoc x) {
     o = x;
-    cmp = (x.fmt == 'sdx' || x.fmt == 'chl') && x.tv.length + x.radio.length > 0 ? ChFCompare(d, x) : null;
+    cmp = (x.fmt == 'sdx' || x.fmt == 'chl' || x.fmt == 'cdx') && x.tv.length + x.radio.length > 0 ? ChFCompare(d, x) : null;
   }
 
   void _redo(String msg) {
@@ -12755,7 +13445,7 @@ class _ChFComparePageState extends State<ChFComparePage> {
     final b = await r.readAsBytes();
     if (!mounted) return;
     final x = ChFDoc.parse(r.name, b);
-    if ((x.fmt != 'sdx' && x.fmt != 'chl') || x.tv.length + x.radio.length == 0) {
+    if ((x.fmt != 'sdx' && x.fmt != 'chl' && x.fmt != 'cdx') || x.tv.length + x.radio.length == 0) {
       toast(context, 'ده مش ملف قنوات أعرف أقراه (${x.readOnly ?? x.fmt})');
       return;
     }
@@ -13227,7 +13917,7 @@ class _ChFileScreenState extends State<ChFileScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text('اختار الملف', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: Colors.white)),
-                        Text('.sdx أو .chl — أي ملف، والتطبيق بيقولك نوعه', style: TextStyle(fontSize: 9.5, color: kMuted)),
+                        Text('.sdx أو .chl أو CDX — أي ملف، والتطبيق بيقولك نوعه', style: TextStyle(fontSize: 9.5, color: kMuted)),
                       ],
                     ),
                   ),
@@ -13254,18 +13944,18 @@ class _ChFileScreenState extends State<ChFileScreen> {
                       ),
                       Pill(
                         d.fmt == 'sdx' ? 'GX .sdx' : d.fmt == 'chl' ? 'CHMax .chl' : d.fmt == 'cdx' ? 'CDX' : 'مش معروف',
-                        on: d.fmt == 'sdx' || d.fmt == 'chl',
-                        tint: d.fmt == 'sdx' || d.fmt == 'chl' ? kOk : kBad,
+                        on: d.fmt == 'sdx' || d.fmt == 'chl' || (d.fmt == 'cdx' && d.cdx != null),
+                        tint: d.fmt == 'sdx' || d.fmt == 'chl' || (d.fmt == 'cdx' && d.cdx != null) ? kOk : kBad,
                       ),
                     ],
                   ),
                   const SizedBox(height: 6),
                   if (d.version.isNotEmpty) _row('نسخة الملف', d.version),
                   _row('الحجم', '${(d.orig.length / 1024).toStringAsFixed(0)} KB'),
-                  if (d.fmt == 'sdx' || d.fmt == 'chl') ...[
+                  if (d.fmt == 'sdx' || d.fmt == 'chl' || d.cdx != null) ...[
                     _row('الأقمار / الترددات', '${d.sats.length} / ${d.tps.length}'),
                     _row('تلفزيون / راديو', '${d.tv.length} / ${d.radio.length}'),
-                    if (d.fmt == 'sdx') _row('أطول اسم', '${d.maxName} حرف'),
+                    if (d.fmt == 'sdx' || d.fmt == 'cdx') _row('أطول اسم', '${d.maxName} حرف'),
                   ],
                   _row('تعديلات لسه متحفظتش', '${d.changes}'),
                 ],
@@ -13286,6 +13976,20 @@ class _ChFileScreenState extends State<ChFileScreen> {
                 ),
               ),
             ],
+            if (d.cdx != null && d.readOnly == null) ...[
+              const SizedBox(height: 8),
+              Card2(
+                color: kCdxWarn.withValues(alpha: 0.12),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Icon(Icons.warning_amber_rounded, size: 16, color: kCdxWarn),
+                    const SizedBox(width: 8),
+                    const Expanded(child: Text(kCdxUntested, style: TextStyle(fontSize: 11.5, color: Colors.white, height: 1.45))),
+                  ],
+                ),
+              ),
+            ],
             if (d.readOnly == null && d.noDelete != null) ...[
               const SizedBox(height: 8),
               Card2(
@@ -13293,7 +13997,7 @@ class _ChFileScreenState extends State<ChFileScreen> {
               ),
             ],
             const SizedBox(height: 10),
-            if (d.fmt == 'sdx' || d.fmt == 'chl') ...[
+            if (d.fmt == 'sdx' || d.fmt == 'chl' || d.cdx != null) ...[
               Row(
                 children: [
                   Expanded(
@@ -17594,7 +18298,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     final b = await r.readAsBytes();
     if (!mounted) return;
     final x = ChFDoc.parse(r.name, b);
-    if ((x.fmt != 'sdx' && x.fmt != 'chl') || x.tv.length + x.radio.length == 0) {
+    if ((x.fmt != 'sdx' && x.fmt != 'chl' && x.fmt != 'cdx') || x.tv.length + x.radio.length == 0) {
       toast(context, 'ده مش ملف قنوات أعرف أقراه (${x.readOnly ?? x.fmt})');
       return;
     }
