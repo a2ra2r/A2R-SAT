@@ -606,8 +606,21 @@ class Library extends ChangeNotifier {
 
 // ================= التطبيق =================
 
+/// لو حصل خطأ قبل أول شاشة، بنعرضه بدل ما التطبيق يقف على شاشة سودا.
+String? gStartupError;
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  ErrorWidget.builder = (d) => Container(
+        color: const Color(0xFF14161C),
+        padding: const EdgeInsets.all(16),
+        alignment: Alignment.center,
+        child: SingleChildScrollView(
+          child: Text('خطأ في الواجهة:\n${d.exceptionAsString()}',
+              textDirection: TextDirection.rtl, style: const TextStyle(color: Colors.white, fontSize: 12, height: 1.5)),
+        ),
+      );
+  try {
   await Store.init();
   await AppLog.initPersist(); // زي A2R Home: السجل بيتحفظ في ملف — لو التطبيق قفل، المرة الجاية فيه اللي حصل قبلها
   FlutterError.onError = (d) {
@@ -628,7 +641,58 @@ Future<void> main() async {
   await Settings.i.load();
   await Library.i.load();
   loadPal();
+  } catch (e, st) {
+    gStartupError = '$e';
+    AppLog.add('CRASH', 'بداية التطبيق: $e');
+    AppLog.add('CRASH', 'المكان: ${st.toString().split('\n').take(6).join(' | ')}');
+  }
   runApp(A2RSat());
+}
+
+class CrashPage extends StatelessWidget {
+  final String err;
+  const CrashPage(this.err, {super.key});
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color(0xFF14161C),
+      body: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text('التطبيق وقف قبل ما يفتح',
+                  style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w800)),
+              const SizedBox(height: 8),
+              const Text('انسخ السجل وابعته، وفيه اللي حصل بالظبط.',
+                  style: TextStyle(color: Color(0xFFB9BEC9), fontSize: 12)),
+              const SizedBox(height: 12),
+              Expanded(
+                child: Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(color: const Color(0xFF1B1E25), borderRadius: BorderRadius.circular(10)),
+                  child: SingleChildScrollView(
+                    child: Text(err, textDirection: TextDirection.ltr,
+                        style: const TextStyle(color: Colors.white70, fontSize: 11.5, height: 1.5)),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: () async {
+                  final txt = AppLog.I.lines.isEmpty ? err : AppLog.I.lines.join('\n');
+                  await Clipboard.setData(ClipboardData(text: txt));
+                },
+                icon: const Icon(Icons.copy_rounded, size: 16),
+                label: const Text('انسخ السجل'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 /// [HOME-SHARED] نقطة الدخول للشغل في الخلفية (Kotlin A2RBg بيشغّلها من غير شاشة) — بس لزراير ريموت الإشعار
@@ -669,7 +733,7 @@ class A2RSat extends StatelessWidget {
         child: Directionality(textDirection: TextDirection.rtl, child: w!),
       ),
       theme: a2rTheme(),
-      home: const Shell(),
+      home: gStartupError == null ? const Shell() : CrashPage(gStartupError!),
       ),
     );
   }
@@ -7916,7 +7980,9 @@ class BinFile {
 
   int chTp(int i, {bool radio = false}) => u16(raw, chRec(i, radio: radio) + 44);
   int chSid(int i, {bool radio = false}) => u16(raw, chRec(i, radio: radio) + 46);
-  int chFav(int i, {bool radio = false}) => raw[chRec(i, radio: radio) + 52];
+  /// البايت 52 حزمة بتات في ملفات المستخدم (1،2،4،8،16،32،64،128،0x28،0xC0) — بنقرا بت المفضلة بس.
+  int chFav(int i, {bool radio = false}) => raw[chRec(i, radio: radio) + 52] & 1;
+  int chFlags(int i, {bool radio = false}) => raw[chRec(i, radio: radio) + 52];
   bool chScrambled(int i, {bool radio = false}) =>
       (raw[chRec(i, radio: radio) + 53] & 0x10) != 0;
   bool chHd(int i, {bool radio = false}) =>
@@ -8501,9 +8567,13 @@ class BinDraft {
     if (old == fav) return false;
     final name = view.chName(i, radio: radio);
     return _apply(
-      '${fav ? 'قفل' : 'فك قفل'} القناة: «$name»',
+      '${fav ? 'ضيف للمفضلة' : 'شيل من المفضلة'}: «$name»',
       (next, v) {
-        next[v.chRec(i, radio: radio) + 52] = fav ? 1 : 0;
+        // بنغير بت المفضلة (بت 0) بس. البايت ده فيه بتات تانية في ملفات حقيقية (2 و4 و8 و16 و32 و64 و128)،
+        // وكانت بتتمسح لما نكتب 1 أو 0 على البايت كله.
+        final o = v.chRec(i, radio: radio) + 52;
+        final cur = next[o];
+        next[o] = fav ? (cur | 1) : (cur & ~1);
       },
     );
   }
@@ -8560,12 +8630,15 @@ class BinDraft {
     }
     if (changed == 0) return 0;
     final ok = _apply(
-      '${fav ? 'قفل' : 'فك قفل'} $changed قناة',
+      '${fav ? 'ضيف $changed قناة للمفضلة' : 'شيل $changed قناة من المفضلة'}',
       (next, v) {
         for (final i in idxs) {
           if (i < 0 || i >= n) continue;
           if ((v.chFav(i, radio: radio) != 0) == fav) continue;
-          next[v.chRec(i, radio: radio) + 52] = fav ? 1 : 0;
+          // نفس قاعدة setFav: بت المفضلة بس، وباقي بتات البايت زي ما هي.
+          final o = v.chRec(i, radio: radio) + 52;
+          final cur = next[o];
+          next[o] = fav ? (cur | 1) : (cur & ~1);
         }
       },
     );
