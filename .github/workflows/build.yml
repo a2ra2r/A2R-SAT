@@ -1654,7 +1654,9 @@ jobs:
           echo "### 🖼️ الأيقونة: اتولدت لكل الكثافات (mdpi→xxxhdpi) + النسخة التكيفية" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Analyze (يوقف البناء لو في خطأ في الكود)
-        run: flutter analyze --no-fatal-infos --no-fatal-warnings lib/main.dart
+        run: |
+          set -o pipefail
+          flutter analyze --no-fatal-infos --no-fatal-warnings lib/main.dart 2>&1 | tee /tmp/analyze.log
 
       - name: Build release APK
         run: |
@@ -1677,6 +1679,22 @@ jobs:
             fi
             echo "- توقيع A2R-SAT.apk: \`$GOT\`" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      - name: لو البناء وقع — آخر سطور السجل في الملخص
+        if: failure()
+        run: |
+          {
+            echo "### ❌ البناء وقع — آخر سطور السجل"
+            for f in /tmp/analyze.log /tmp/build.log; do
+              if [ -s "$f" ]; then
+                echo "**$(basename "$f")** (آخر 60 سطر):"
+                echo '```'
+                tail -n 60 "$f" | cut -c1-300
+                echo '```'
+              fi
+            done
+            [ -s /tmp/analyze.log ] || [ -s /tmp/build.log ] || echo "الخطوة اللي وقعت قبل التحليل/البناء — افتح الخطوة الحمرا في الـ log."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
