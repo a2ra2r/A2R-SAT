@@ -764,6 +764,7 @@ Future<void> main() async {
       );
   try {
   await Store.init();
+  AppLog.detail = Store.p.getBool(AppLog.kDetailKey) ?? false; // 2026-12-09: السجل ملخص إلا لو «سجل تفصيلي» مفتوح
   await AppLog.initPersist(); // زي A2R Home: السجل بيتحفظ في ملف — لو التطبيق قفل، المرة الجاية فيه اللي حصل قبلها
   FlutterError.onError = (d) {
     AppLog.add('ERR', '${d.exception}');
@@ -911,9 +912,9 @@ class A2RBar extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(title, style: const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w700, color: Colors.white, height: 1.15)),
+                Text(title, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: Colors.white, height: 1.15)),
                 const SizedBox(height: 1),
-                Text(sub, style: const TextStyle(fontSize: 10, color: kMuted), maxLines: 1, overflow: TextOverflow.ellipsis),
+                Text(sub, style: const TextStyle(fontSize: 12, color: kMuted), maxLines: 1, overflow: TextOverflow.ellipsis),
               ],
             ),
           ),
@@ -978,13 +979,13 @@ class Pill extends StatelessWidget {
     return GestureDetector(
       onTap: onTap,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
         decoration: BoxDecoration(
           color: on ? c.withValues(alpha: 0.14) : kSurface2,
           borderRadius: BorderRadius.circular(999),
           border: Border.all(color: on ? c.withValues(alpha: 0.45) : Colors.white.withValues(alpha: 0.08)),
         ),
-        child: Text(text, style: TextStyle(fontSize: 10.5, color: on ? Color.lerp(c, Colors.white, 0.35) : kMuted, fontWeight: on ? FontWeight.w700 : FontWeight.w500)),
+        child: Text(text, style: TextStyle(fontSize: 12, color: on ? Color.lerp(c, Colors.white, 0.35) : kMuted, fontWeight: on ? FontWeight.w700 : FontWeight.w500)),
       ),
     );
   }
@@ -1001,7 +1002,7 @@ class Hdr extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(2, 6, 2, 0),
       child: Row(
         children: [
-          Text(text, style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: Color(0xFF8B93A1))),
+          Text(text, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Color(0xFF8B93A1))),
           const Spacer(),
           if (trailing != null) trailing!,
         ],
@@ -1060,6 +1061,22 @@ class AppLog extends ChangeNotifier {
   static const int maxLines = 3000;
   final List<LogLine> lines = [];
 
+  /// 2026-12-09: «سجل تفصيلي» (الـ hex وجسم كل رسالة من الريسيفر) — مقفول افتراضي علشان السجل يفضل خفيف ومفيد
+  static bool detail = false;
+  static const kDetailKey = 'log_detail';
+  static Future<void> setDetail(bool on) async {
+    detail = on;
+    try {
+      await Store.p.setBool(kDetailKey, on);
+    } catch (_) {}
+    add('LOG', on ? 'السجل التفصيلي اتفتح' : 'السجل رجع ملخص');
+  }
+
+  /// الملخص: أول [n] حرف بس من الرسائل الطويلة (التفصيلي = كله)
+  static String clip(String s, [int n = 160]) => detail || s.length <= n ? s : '${s.substring(0, n)}… (${s.length} حرف)';
+
+  static bool _notifyQ = false;
+
   /// أي كلمة سر أو باسورد بتتشال قبل ما تتكتب في السجل.
   static String redact(String s) {
     return s
@@ -1091,7 +1108,14 @@ class AppLog extends ChangeNotifier {
       debugPrint(l.toString());
       return true;
     }());
-    I.notifyListeners();
+    // 2026-12-09: السطور اللي جاية مع بعض (رسالة ريسيفر فيها باكتات كتير) = تحديث واحد لشاشة السجل
+    if (!_notifyQ) {
+      _notifyQ = true;
+      scheduleMicrotask(() {
+        _notifyQ = false;
+        I.notifyListeners();
+      });
+    }
     if (_file != null) _flushT ??= Timer(const Duration(seconds: 2), () => flush());
   }
 
@@ -1186,6 +1210,16 @@ class _LogPageState extends State<LogPage> {
             for (final t in [null, 'STB', 'PLAYER', 'APP', 'ERR'])
               ChoiceChip(label: Text(t ?? 'الكل'), selected: tag == t, onSelected: (_) => setState(() => tag = t)),
           ]),
+        ),
+        SwitchListTile(
+          dense: true,
+          value: AppLog.detail,
+          title: const Text('سجل تفصيلي'),
+          subtitle: const Text('افتحه بس لو هتبعتلي مشكلة في الريسيفر — بيكتب كل رسالة بالتفصيل وبيتقل على الموبايل', style: TextStyle(fontSize: 12, color: kMuted)),
+          onChanged: (v) async {
+            await AppLog.setDetail(v);
+            if (mounted) setState(() {});
+          },
         ),
         const Padding(
           padding: EdgeInsets.symmetric(horizontal: 10),
@@ -1376,6 +1410,10 @@ class Rx extends ChangeNotifier {
   /// v2: «راكن» = فكّينا الاتصال بنفسنا (التطبيق في الخلفية أو مفيش استخدام دقيقتين) علشان A2R Home / G-MScreen
   /// يقدروا يتصلوا. القوايم بتفضل زي ما هي، وأول طلب بعد كده بيرجّع الاتصال لوحده من غير رسايل.
   bool parked = false;
+  /// اللي اتقرا لحد دلوقتي من القايمة
+  int listGot = 0;
+  int get listTotal => _c?.listTotal ?? 0;
+  String get readProgress => listTotal > 0 ? 'بيقرا ${min(listGot, listTotal)} / $listTotal' : (listGot > 0 ? 'بيقرا $listGot…' : 'بيقرا القايمة…');
   bool get ok => _c?.connected == true || seeded || (parked && _c != null);
 
   // ---- فك الاتصال لوحده (v2) ----
@@ -1808,9 +1846,14 @@ class Rx extends ChangeNotifier {
     notifyListeners();
     if (silent) AppLog.add('STB', 'القنوات: بحدّث من الريسيفر في الخلفية (اللي ظاهر النسخة المحفوظة)');
     try {
+      listGot = 0;
       cl.onListPage = (soFar) {
         listTick++;
-        if (!progressive || chans.length >= soFar.length) return;
+        listGot = soFar.length;
+        if (!progressive || chans.length >= soFar.length) {
+          if (loadingList || bgLoad) notifyListeners();
+          return;
+        }
         chans = List.of(soFar);
         notifyListeners();
       };
@@ -2928,6 +2971,8 @@ class GmClient extends ChangeNotifier {
   GmClient(this.host);
   /// chedit9: بيتنده بعد كل صفحة (100 قناة) وقت قراية القايمة — علشان القمر المختار يظهر أول ما قنواته توصل
   void Function(List<StbChannel> soFar)? onListPage;
+  /// عدد القنوات اللي الريسيفر قال عليه (للعداد «بيقرا N / M»)
+  int listTotal = 0;
   /// الاتصال المفتوح حاليًا من تبويب الريسيفر (الريسيفر بيقبل موبايل واحد بس، فالكاست بيستخدم نفس الاتصال)
   static GmClient? active;
 
@@ -3055,7 +3100,7 @@ class GmClient extends ChangeNotifier {
   }
 
   void _onData(List<int> d) {
-    AppLog.add('STB', '← ${d.length}B ${hexPreview(d)}');
+    if (AppLog.detail) AppLog.add('STB', '← ${d.length}B ${hexPreview(d)}');
     _buf.addAll(d);
     if (_loginWait != null && !_loginWait!.isCompleted) {
       if (_buf.length >= 108) {
@@ -3067,7 +3112,7 @@ class GmClient extends ChangeNotifier {
       }
     }
     for (final p in gmTakePackets(_buf)) {
-      AppLog.add('STB', '← type=${p.type} status=${p.status} body=${p.body.length}B ${p.body.isEmpty ? '' : utf8.decode(p.body.take(300).toList(), allowMalformed: true)}');
+      AppLog.add('STB', '← type=${p.type} status=${p.status} body=${p.body.length}B${p.body.isEmpty ? '' : AppLog.detail ? ' ${utf8.decode(p.body.take(300).toList(), allowMalformed: true)}' : p.body.length <= 80 ? ' ${utf8.decode(p.body, allowMalformed: true)}' : ''}');
       if (p.type >= 2000 && p.type < 3000) {
         _looseNotify(p.type);
         onNotify?.call(p.type);
@@ -3104,7 +3149,14 @@ class GmClient extends ChangeNotifier {
     _s?.destroy();
     _s = null;
     _buf.clear();
+    // 2026-12-09: الطلبات اللي كانت مستنية تخلص بخطأ على طول (بدل ما تفضل معلقة لحد الـ timeout)
+    for (final c in _wait.values) {
+      if (!c.isCompleted) c.completeError(const SocketException('اتقفل الاتصال'));
+    }
     _wait.clear();
+    if (_loginWait != null && !_loginWait!.isCompleted) {
+      _loginWait!.completeError(const SocketException('اتقفل الاتصال'));
+    }
   }
 
   /// chedit8: طلبين من نفس النوع في نفس الوقت (زي قراية القايمة مرتين — واحدة من notify 2002 وواحدة بعد الترتيب)
@@ -3138,7 +3190,7 @@ class GmClient extends ChangeNotifier {
     if (_s == null) await connect();
     final body = gmEncode(request, fields, json: json);
     // v-ch5: طلبات الباسورد (1056 فحص، 1008 فتح الشاشة، 1052 تغيير) مبتتكتبش بالباسورد في السجل
-    if (request != 26) AppLog.add('STB', '→ $request ${const {1056, 1008, 1052}.contains(request) ? '(الباسورد مخفي)' : body}');
+    if (request != 26) AppLog.add('STB', '→ $request ${const {1056, 1008, 1052}.contains(request) ? '(الباسورد مخفي)' : AppLog.clip('$body')}');
     Completer<GmPacket>? c;
     if (reply) {
       _wait.remove(request);
@@ -3242,6 +3294,7 @@ class GmClient extends ChangeNotifier {
       AppLog.add('STB', 'LIST ChannelNum=$total (من طلب 15)');
     }
     var end = total > 0 ? total - 1 : 4999;
+    listTotal = total > 0 ? total : 0;
     // الطريقة اللي نجحت قبل كده للريسيفر ده نجرّبها الأول، وبعدها باقي الطرق (قراية بس)
     final saved = Store.p.getString('stb_lv_$sn');
     final order = [if (saved != null && _listVariants.contains(saved)) saved, ..._listVariants.where((v) => v != saved)];
@@ -3268,6 +3321,7 @@ class GmClient extends ChangeNotifier {
       if (n > 0) {
         total = n;
         end = n - 1;
+        listTotal = n;
       }
       for (final v in order) {
         try {
@@ -3543,7 +3597,7 @@ class GmClient extends ChangeNotifier {
   Future<GmPacket?> sendPacket(int request, Map<String, dynamic> fields, {Duration timeout = const Duration(seconds: 6)}) async {
     if (_s == null) await connect();
     final body = gmEncode(request, fields, json: json);
-    AppLog.add('STB', '→ $request $body');
+    AppLog.add('STB', '→ $request ${AppLog.clip('$body')}');
     _wait.remove(request);
     final c = _wait[request] = Completer<GmPacket>();
     _s!.add(gmFrame(utf8.encode(body)));
@@ -3928,9 +3982,9 @@ class EmptyCard extends StatelessWidget {
             child: Icon(icon, size: 25, color: kGold),
           ),
           const SizedBox(height: 12),
-          Text(title, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: Colors.white), textAlign: TextAlign.center),
+          Text(title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: Colors.white), textAlign: TextAlign.center),
           const SizedBox(height: 6),
-          Text(body, style: const TextStyle(fontSize: 11.5, color: kMuted, height: 1.5), textAlign: TextAlign.center),
+          Text(body, style: const TextStyle(fontSize: 13, color: kMuted, height: 1.5), textAlign: TextAlign.center),
           if (action != null) ...[
             const SizedBox(height: 14),
             SizedBox(
@@ -3947,6 +4001,71 @@ class EmptyCard extends StatelessWidget {
     );
   }
 }
+
+/// شريط أدوات ثابت تحت للقنوات المتحددة: نقل / تسمية / مسح / تراجع + «⋯» (كل زرار ≥ 48dp)
+class SelToolbar extends StatelessWidget {
+  final List<(IconData, String, VoidCallback?, bool)> items; // أيقونة، اسم، الفعل، أحمر؟
+  final VoidCallback? onMore;
+  const SelToolbar({super.key, required this.items, this.onMore});
+
+  @override
+  Widget build(BuildContext context) {
+    Widget btn(IconData ic, String t, VoidCallback? f, bool danger, Key k) {
+      final c = f == null ? kMuted.withValues(alpha: 0.45) : (danger ? kBad : kGold);
+      return Expanded(
+        child: InkWell(
+          key: k,
+          borderRadius: BorderRadius.circular(12),
+          onTap: f,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 56),
+            child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+              Icon(ic, size: 24, color: c),
+              const SizedBox(height: 2),
+              Text(t, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: f == null ? kMuted : Colors.white)),
+            ]),
+          ),
+        ),
+      );
+    }
+
+    return SafeArea(
+      top: false,
+      child: Container(
+        margin: const EdgeInsets.fromLTRB(10, 4, 10, 6),
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+        decoration: BoxDecoration(color: kSurface2, borderRadius: BorderRadius.circular(16), border: Border.all(color: kGold.withValues(alpha: 0.45))),
+        child: Row(children: [
+          for (final it in items) btn(it.$1, it.$2, it.$3, it.$4, ValueKey('seltool_${it.$2}')),
+          if (onMore != null) btn(Icons.more_horiz_rounded, 'المزيد', onMore, false, const ValueKey('seltool_more')),
+        ]),
+      ),
+    );
+  }
+}
+
+/// قايمة «⋯» للأدوات التانية
+Future<void> selMoreSheet(BuildContext context, List<(IconData, String, VoidCallback?)> items) => showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: kSurface,
+      builder: (c) => SafeArea(
+        child: ListView(shrinkWrap: true, padding: const EdgeInsets.symmetric(vertical: 8), children: [
+          for (final it in items)
+            ListTile(
+              minTileHeight: 52,
+              enabled: it.$3 != null,
+              leading: Icon(it.$1, color: it.$3 == null ? kMuted : kGold),
+              title: Text(it.$2, style: const TextStyle(fontSize: 15)),
+              onTap: it.$3 == null
+                  ? null
+                  : () {
+                      Navigator.pop(c);
+                      it.$3!();
+                    },
+            ),
+        ]),
+      ),
+    );
 
 // ================= الهيكل =================
 
@@ -4957,6 +5076,21 @@ class SettingsPage extends StatelessWidget {
         return ListView(
           padding: const EdgeInsets.fromLTRB(14, 2, 14, 16),
           children: [
+            const Hdr('نسخة احتياطية'),
+            Card2(
+              pad: EdgeInsets.zero,
+              child: Material(
+                color: Colors.transparent,
+                child: ListTile(
+                  leading: Icon(Icons.backup_rounded, color: kGold),
+                  title: const Text('نسخة احتياطية للإعدادات', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: Colors.white)),
+                  subtitle: const Text('الريسيفرات والمفضلة والمجموعات وأسامي الأقمار — وبتقبل نسخة A2R Home', style: TextStyle(fontSize: 12, color: kMuted)),
+                  trailing: const Icon(Icons.chevron_left_rounded, size: 20, color: kMuted),
+                  onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const SatBackupPage())),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
             const Hdr('السجل'),
             Card2(
               child: Column(
@@ -5166,6 +5300,228 @@ class SettingsPage extends StatelessWidget {
   }
 }
 
+// ================= نسخة احتياطية للإعدادات (2026-12-09، زي A2R Home) =================
+/// المفاتيح اللي عمرها ما بتتنقل: أي باسورد/توكن/قفل، رقم الموبايل اللي بيتبعت للريسيفر، أكواد ربط Link والكمبيوتر
+bool satBackupSkipKey(String k) {
+  final l = k.toLowerCase();
+  return l.startsWith('app_lock') || l.contains('password') || l.contains('token') || l == 'client_uuid' || l == 'link_devs' || l == 'pc_saved' || l.startsWith('fold_');
+}
+
+/// لينكات «أصوات خارجية» خاصة بيك — بتدخل النسخة بس لو اخترت ده بنفسك
+bool satBackupIsExtAudioKey(String k) => k == ExtAudioStore.kList || k.startsWith('ext_aud_ch_');
+
+/// من نسخة A2R Home بناخد حاجات الريسيفر بس (مش الراوتر/الحظر/الألوان الدهبي…)
+bool satFromHomeKey(String k) =>
+    k.startsWith('stb_') || k.startsWith('ext_aud') || k.startsWith('ch_') || k.startsWith('dish_') || k.startsWith('player_') ||
+    const {'name_dict', 'finder_cfg', 'voice_learned', 'cat_table', 'receiver_ip'}.contains(k);
+
+Map<String, dynamic> satBuildBackup(Map<String, Object?> prefs, DateTime now, {bool extAudio = false}) => {
+      'app': 'A2R-SAT',
+      'v': 1,
+      'appv': appVersion,
+      'at': now.toIso8601String(),
+      'extAudio': extAudio,
+      'prefs': {
+        for (final e in prefs.entries)
+          if (!satBackupSkipKey(e.key) && (extAudio || !satBackupIsExtAudioKey(e.key)) && e.value != null)
+            e.key: {
+              't': e.value is bool ? 'b' : e.value is int ? 'i' : e.value is double ? 'd' : e.value is List ? 'l' : 's',
+              'v': e.value,
+            },
+      },
+    };
+
+/// بيقرا الملف ويتأكد إنه نسخة A2R-SAT أو A2R Home (أو يرمي FormatException)
+Map satParseBackup(String text) {
+  Object? d;
+  try {
+    d = jsonDecode(text);
+  } catch (_) {
+    throw const FormatException('الملف ده مش نسخة A2R-SAT ولا A2R Home');
+  }
+  if (d is! Map || (d['app'] != 'A2R-SAT' && d['app'] != 'A2R Home') || d['prefs'] is! Map) throw const FormatException('الملف ده مش نسخة A2R-SAT ولا A2R Home');
+  return d;
+}
+
+/// المفاتيح اللي هترجع فعلاً من الملف ده
+Iterable<String> satRestoreKeys(Map d) {
+  final home = d['app'] == 'A2R Home';
+  return (d['prefs'] as Map).keys.map((k) => '$k').where((k) => !satBackupSkipKey(k) && (!home || satFromHomeKey(k)));
+}
+
+/// (pure) ملخص اللي هيرجع — قبل ما نكتب أي حاجة
+List<({String label, int n})> satBackupSummary(Map d) {
+  final prefs = d['prefs'] is Map ? d['prefs'] as Map : const {};
+  final keys = satRestoreKeys(d).toSet();
+  int lenOf(String k) {
+    if (!keys.contains(k)) return 0;
+    final e = prefs[k];
+    if (e is! Map) return 0;
+    final v = e['v'];
+    if (v is List) return v.length;
+    if (v is String) {
+      try {
+        final j = jsonDecode(v);
+        if (j is List) return j.length;
+        if (j is Map) return j.length;
+      } catch (_) {}
+    }
+    return 0;
+  }
+
+  int keysWith(String pre) => keys.where((k) => k.startsWith(pre)).length;
+  final rx = max(lenOf('stb_book'), lenOf('rx_saved'));
+  final out = <({String label, int n})>[
+    (label: 'الريسيفرات المحفوظة', n: rx),
+    (label: 'القنوات المفضلة', n: lenOf('stb_favs')),
+    (label: 'مجموعات القنوات', n: lenOf('stb_groups')),
+    (label: 'أسامي الأقمار', n: keysWith('stb_satnames_')),
+    (label: 'الأصوات الخارجية', n: lenOf(ExtAudioStore.kList)),
+    (label: 'صوت القنوات (اختياراتك)', n: keysWith('stb_aud_') + keysWith('ext_aud_ch_')),
+  ];
+  const known = {'stb_book', 'rx_saved', 'stb_favs', 'stb_groups', ExtAudioStore.kList};
+  final rest = keys.where((k) => !known.contains(k) && !k.startsWith('stb_satnames_') && !k.startsWith('stb_aud_') && !k.startsWith('ext_aud_ch_')).length;
+  return [
+    for (final x in out)
+      if (x.n > 0) x,
+    (label: 'إعدادات تانية', n: rest),
+  ];
+}
+
+/// بيرجع عدد المفاتيح أو يرمي FormatException
+Future<int> satRestoreBackup(SharedPreferences p, String text) async {
+  final d = satParseBackup(text);
+  final keys = satRestoreKeys(d).toSet();
+  var n = 0;
+  for (final e in (d['prefs'] as Map).entries) {
+    final k = '${e.key}';
+    if (!keys.contains(k) || e.value is! Map) continue;
+    final t = e.value['t'], v = e.value['v'];
+    if (t == 'b' && v is bool) await p.setBool(k, v);
+    if (t == 'i' && v is num) await p.setInt(k, v.toInt());
+    if (t == 'd' && v is num) await p.setDouble(k, v.toDouble());
+    if (t == 's' && v is String) await p.setString(k, v);
+    if (t == 'l' && v is List) await p.setStringList(k, [for (final x in v) '$x']);
+    n++;
+  }
+  return n;
+}
+
+String satBackupFileName(DateTime d) => 'A2R-SAT-backup-${d.year}${d.month.toString().padLeft(2, '0')}${d.day.toString().padLeft(2, '0')}.json';
+
+class SatBackupPage extends StatefulWidget {
+  const SatBackupPage({super.key});
+  @override
+  State<SatBackupPage> createState() => _SatBackupPageState();
+}
+
+class _SatBackupPageState extends State<SatBackupPage> {
+  bool withExtAudio = false; // دايمًا مقفول لما الصفحة تفتح
+
+  Future<Uint8List> _bytes() async {
+    final m = {for (final k in Store.p.getKeys()) k: Store.p.get(k)};
+    return Uint8List.fromList(utf8.encode(const JsonEncoder.withIndent(' ').convert(satBuildBackup(m, DateTime.now(), extAudio: withExtAudio))));
+  }
+
+  Future<void> _save() async {
+    try {
+      final u = await FilePicker.saveFile(fileName: satBackupFileName(DateTime.now()), bytes: await _bytes(), mimeType: 'application/json', dialogTitle: 'احفظ النسخة (اختار Download)');
+      if (mounted) toast(context, u == null ? 'اتلغى' : 'اتحفظت ✓');
+    } catch (e) {
+      if (mounted) toast(context, 'مقدرتش أحفظ: $e');
+    }
+  }
+
+  Future<void> _share() async {
+    if (withExtAudio && !await confirm(context, 'النسخة دي فيها لينكات الأصوات الخارجية بتاعتك. أي حد يوصله الملف هيقدر يستخدمها. تشاركها برضو؟')) return;
+    final f = File('${(await getTemporaryDirectory()).path}/${satBackupFileName(DateTime.now())}');
+    await f.writeAsBytes(await _bytes());
+    await SharePlus.instance.share(ShareParams(files: [XFile(f.path)], text: 'نسخة إعدادات A2R-SAT'));
+  }
+
+  Future<void> _restore() async {
+    final r = await FilePicker.pickFile(type: FileType.any);
+    if (r == null || !mounted) return;
+    final String text;
+    final Map d;
+    try {
+      text = utf8.decode(await r.readAsBytes(), allowMalformed: true);
+      d = satParseBackup(text);
+    } catch (e) {
+      if (mounted) toast(context, '$e'.replaceFirst('FormatException: ', ''));
+      return;
+    }
+    if (!mounted) return;
+    final sum = satBackupSummary(d);
+    final at = DateTime.tryParse('${d['at'] ?? ''}');
+    final home = d['app'] == 'A2R Home';
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('هيرجع إيه؟'),
+        content: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('${home ? 'نسخة A2R Home' : 'نسخة A2R-SAT'}${at != null ? ' من ${at.day}/${at.month}/${at.year} ${hhmm(at.millisecondsSinceEpoch)}' : ''}', style: const TextStyle(color: kMuted, fontSize: 12)),
+            if (home) const Text('هاخد منها حاجات الريسيفر بس — الراوتر والحظر والألوان مش هيتنقلوا.', style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
+            const SizedBox(height: 8),
+            for (final x in sum)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 3),
+                child: Row(children: [
+                  Icon(Icons.check_circle_outline_rounded, size: 18, color: kGold),
+                  const SizedBox(width: 8),
+                  Expanded(child: Text(x.label, style: const TextStyle(fontSize: 13))),
+                  Text('${x.n}', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
+                ]),
+              ),
+            const SizedBox(height: 8),
+            const Text('الإعدادات الحالية اللي بنفس الاسم هتتغير. باقي الإعدادات مش هتتلمس.', style: TextStyle(color: kMuted, fontSize: 12, height: 1.5)),
+          ]),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('رجّع')),
+        ],
+      ),
+    );
+    if (go != true) return;
+    try {
+      final n = await satRestoreBackup(Store.p, text);
+      AppLog.add('APP', 'رجّعت نسخة ${home ? 'A2R Home' : 'A2R-SAT'} ($n إعداد)');
+      if (mounted) toast(context, 'رجعت $n إعداد ✓ — اقفل التطبيق وافتحه تاني علشان كله يتحدّث');
+    } catch (e) {
+      if (mounted) toast(context, '$e'.replaceFirst('FormatException: ', ''));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('نسخة احتياطية')),
+      body: ListView(padding: const EdgeInsets.all(14), children: [
+        const Text('النسخة فيها: الريسيفرات المحفوظة، المفضلة والمجموعات، أسامي الأقمار، اختيارات الصوت والمشغّل، القواميس والتصنيفات. '
+            'مش فيها أي باسورد ولا أكواد ربط. المكتبة نفسها مش جوه النسخة (تستوردها تاني من الـ zip).',
+            style: TextStyle(color: kMuted, fontSize: 13, height: 1.6)),
+        const SizedBox(height: 4),
+        const Text('تقدر كمان ترجّع نسخة A2R Home — هياخد منها حاجات الريسيفر بس.', style: TextStyle(color: kMuted, fontSize: 13, height: 1.6)),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          value: withExtAudio,
+          title: const Text('ضمّن الأصوات الخارجية', style: TextStyle(fontSize: 14)),
+          subtitle: const Text('اللينكات دي خاصة بيك — سيبها مقفولة لو هتشارك الملف مع حد', style: TextStyle(fontSize: 12, color: kMuted)),
+          onChanged: (v) => setState(() => withExtAudio = v),
+        ),
+        const SizedBox(height: 4),
+        FilledButton.icon(style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)), onPressed: _save, icon: const Icon(Icons.save_alt_rounded), label: const Text('احفظ نسخة (Downloads)', style: TextStyle(fontSize: 14))),
+        const SizedBox(height: 8),
+        OutlinedButton.icon(style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)), onPressed: _share, icon: const Icon(Icons.share_rounded), label: const Text('شارك النسخة (واتساب/درايف…)', style: TextStyle(fontSize: 14))),
+        const SizedBox(height: 8),
+        OutlinedButton.icon(style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)), onPressed: _restore, icon: const Icon(Icons.restore_rounded), label: const Text('رجّع من نسخة (SAT أو Home)', style: TextStyle(fontSize: 14))),
+      ]),
+    );
+  }
+}
+
 // ================= قنوات اتفتحت قريب (لزرار RECALL المطوّل) =================
 class Recent {
   static List<({String id, String name, bool radio})> get all {
@@ -5194,94 +5550,61 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
+  static const _big = <(IconData, String, String, String)>[
+    (Icons.settings_remote_rounded, 'الريموت', 'كل الزراير', 'remote'),
+    (Icons.tv_rounded, 'القنوات', 'قايمة · بحث', 'channels'),
+    (Icons.play_circle_fill_rounded, 'المشاهدة', 'على الموبايل', 'playback'),
+  ];
+  static const _small = <(IconData, String, String, String)>[
+    (Icons.cleaning_services_rounded, 'تنضيف', 'مكرر وتسمية وترتيب', 'cleanup'),
+    (Icons.tune_rounded, 'المنظم', 'ترتيب · تصنيف · قواميس', 'organizer'),
+    (Icons.satellite_alt_rounded, 'الأقمار', 'ترددات · ضبط الطبق', 'sats'),
+    (Icons.lock_rounded, 'الأمان والرقابة', 'قفل وكلمة سر', 'security'),
+  ];
+
+  void _open(String id) {
+    buzz();
+    kSection.value = id;
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: Listenable.merge([Rx.i, Library.i]),
       builder: (context, _) {
         final rx = Rx.i;
-        final w = (MediaQuery.of(context).size.width - 28 - 9) / 2;
-        final tiles = <(IconData, String, String, String)>[
-          (Icons.settings_remote_rounded, 'الريموت', 'كل زراير الريسيفر', 'remote'),
-          (Icons.tv_rounded, 'القنوات', 'قايمة الريسيفر · بحث', 'channels'),
-          (Icons.cleaning_services_rounded, 'تنضيف', 'مكرر وتسمية وترتيب', 'cleanup'),
-          (Icons.tune_rounded, 'المنظم', 'ترتيب · تصنيف · قواميس', 'organizer'),
-          (Icons.satellite_alt_rounded, 'الأقمار', 'ترددات · ضبط الطبق', 'sats'),
-          (Icons.lock_rounded, 'الأمان والرقابة', 'قفل وكلمة سر', 'security'),
-          (Icons.play_circle_fill_rounded, 'المشاهدة', 'بث القناة على الموبايل', 'playback'),
-        ];
         return ListView(
           padding: const EdgeInsets.fromLTRB(14, 2, 14, 14),
           children: [
             _rxCard(context, rx),
+            const SizedBox(height: 12),
+            Row(children: [
+              for (var k = 0; k < _big.length; k++) ...[
+                if (k > 0) const SizedBox(width: 9),
+                Expanded(child: _bigTile(_big[k])),
+              ],
+            ]),
+            const Hdr('الأقسام'),
+            const SizedBox(height: 6),
+            LayoutBuilder(builder: (context, c) {
+              final cols = c.maxWidth > 900 ? 4 : (c.maxWidth > 600 ? 3 : 2);
+              final w = (c.maxWidth - 9 * (cols - 1)) / cols;
+              return Wrap(spacing: 9, runSpacing: 9, children: [for (final t in _small) SizedBox(width: w, child: _smallTile(t))]);
+            }),
             const Hdr('المكتبة'),
             _libCard(context),
-            const Hdr('الأقسام'),
-            const SizedBox(height: 4),
-            Wrap(
-              spacing: 9,
-              runSpacing: 9,
-              children: [
-                for (final t in tiles)
-                  SizedBox(
-                    width: w,
-                    child: Material(
-                      color: kSurface,
-                      borderRadius: BorderRadius.circular(16),
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(16),
-                        onTap: () {
-                          buzz();
-                          kSection.value = t.$4;
-                        },
-                        child: Container(
-                          height: 70,
-                          padding: const EdgeInsets.symmetric(horizontal: 10),
-                          decoration: BoxDecoration(borderRadius: BorderRadius.circular(16), border: Border.all(color: kLine)),
-                          child: Row(
-                            children: [
-                              Container(
-                                width: 31,
-                                height: 31,
-                                decoration: BoxDecoration(
-                                  color: kGold.withValues(alpha: 0.13),
-                                  borderRadius: BorderRadius.circular(10),
-                                  border: Border.all(color: kGold.withValues(alpha: 0.28)),
-                                ),
-                                child: Icon(t.$1, size: 16, color: kGold),
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Column(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(t.$2, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: Colors.white)),
-                                    const SizedBox(height: 2),
-                                    Text(t.$3, style: const TextStyle(fontSize: 8.5, color: kMuted), maxLines: 1, overflow: TextOverflow.ellipsis),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
             const SizedBox(height: 12),
             Card2(
               child: Row(
                 children: [
-                  const Icon(Icons.wifi_off_rounded, size: 16, color: kMuted),
+                  const Icon(Icons.wifi_off_rounded, size: 18, color: kMuted),
                   const SizedBox(width: 8),
                   const Expanded(
                     child: Text('الاتصال بالريسيفر على شبكة البيت بس. المكتبة جوه الموبايل، مفيش سيرفر ولا حساب.',
-                        style: TextStyle(fontSize: 10.5, color: kMuted, height: 1.4)),
+                        style: TextStyle(fontSize: 13, color: kMuted, height: 1.4)),
                   ),
                   if (Library.i.isEmpty)
-                    TextButton(onPressed: () => kSection.value = 'library', child: const Text('استيراد', style: TextStyle(fontSize: 11.5))),
+                    TextButton(onPressed: () => kSection.value = 'library', child: const Text('استيراد', style: TextStyle(fontSize: 13))),
                 ],
               ),
             ),
@@ -5291,47 +5614,111 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  Widget _bigTile((IconData, String, String, String) t) => Material(
+        key: ValueKey('home_big_${t.$4}'),
+        color: kSurface,
+        borderRadius: BorderRadius.circular(18),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(18),
+          onTap: () => _open(t.$4),
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 112),
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+            decoration: BoxDecoration(borderRadius: BorderRadius.circular(18), border: Border.all(color: kGold.withValues(alpha: 0.35))),
+            child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+              Container(
+                width: 48,
+                height: 48,
+                decoration: BoxDecoration(color: kGold.withValues(alpha: 0.15), borderRadius: BorderRadius.circular(14)),
+                child: Icon(t.$1, size: 30, color: kGold),
+              ),
+              const SizedBox(height: 8),
+              Text(t.$2, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: Colors.white)),
+              Text(t.$3, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, color: kMuted)),
+            ]),
+          ),
+        ),
+      );
+
+  Widget _smallTile((IconData, String, String, String) t) => Material(
+        key: ValueKey('home_small_${t.$4}'),
+        color: kSurface,
+        borderRadius: BorderRadius.circular(16),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: () => _open(t.$4),
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 64),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(borderRadius: BorderRadius.circular(16), border: Border.all(color: kLine)),
+            child: Row(children: [
+              Icon(t.$1, size: 24, color: kGold),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(t.$2, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white)),
+                  Text(t.$3, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, color: kMuted)),
+                ]),
+              ),
+            ]),
+          ),
+        ),
+      );
+
   Widget _rxCard(BuildContext context, Rx rx) {
     final inf = rx.info;
     final cur = rx.current;
-    final dot = rx.connecting ? kGold : (rx.ok ? kOk : const Color(0xFF7D8595));
+    // أخضر = متصل • دهبي = مركون مؤقتاً/بيتصل • أحمر = مش متصل
+    final dot = rx.connecting || (rx.ok && rx.parked) ? const Color(0xFFE0B04A) : (rx.ok ? kOk : kBad);
+    final title = rx.connecting
+        ? 'بيدور على الريسيفر…'
+        : (rx.ok ? (inf?.model.isNotEmpty == true ? inf!.model : 'ريسيفر متصل') : 'مش متصل بالريسيفر');
+    final status = rx.connecting
+        ? 'بيتصل…'
+        : rx.ok
+            ? (rx.parked ? 'مفصول مؤقتاً — هيرجع لوحده أول ما تستخدمه' : 'متصل')
+            : (rx.error ?? 'اتصل عشان تفتح القنوات والريموت');
     return Card2(
+      key: const ValueKey('rx_card'),
+      pad: const EdgeInsets.fromLTRB(14, 14, 14, 14),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
-              Container(width: 8, height: 8, decoration: BoxDecoration(color: dot, shape: BoxShape.circle)),
-              const SizedBox(width: 9),
+              Container(key: const ValueKey('rx_dot'), width: 14, height: 14, decoration: BoxDecoration(color: dot, shape: BoxShape.circle, boxShadow: [BoxShadow(color: dot.withValues(alpha: 0.5), blurRadius: 8)])),
+              const SizedBox(width: 10),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      rx.connecting ? 'بيدور على الريسيفر…' : (rx.ok ? (inf?.model.isNotEmpty == true ? inf!.model : 'ريسيفر متصل') : 'مش متصل بالريسيفر'),
-                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white),
-                    ),
+                    Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: Colors.white)),
                     const SizedBox(height: 2),
-                    Text(
-                      rx.ok
-                          ? '${rx.ip}${inf != null && inf.serial.isNotEmpty ? ' · S/N ${inf.serial}' : ''}'
-                          : (rx.error ?? 'اتصل عشان تفتح القنوات والريموت'),
-                      style: TextStyle(fontSize: 10, color: rx.ok ? kMuted : (rx.error != null ? kBad : kMuted)),
-                      maxLines: 2,
-                    ),
+                    Text(status, maxLines: 2, style: TextStyle(fontSize: 13, color: !rx.ok && rx.error != null ? kBad : kMuted)),
+                    if (rx.ok)
+                      Text('${rx.ip}${inf != null && inf.serial.isNotEmpty ? ' · S/N ${inf.serial}' : ''}',
+                          textDirection: TextDirection.ltr, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, color: kMuted)),
                   ],
                 ),
               ),
-              if (rx.connecting)
-                const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-              else if (rx.ok)
-                Pill(cur == null ? 'متصل' : 'قناة ${rx.numOf(cur)}', on: true)
-              else
-                FilledButton(
-                  style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6), minimumSize: const Size(0, 32)),
-                  onPressed: () => openConnect(context),
-                  child: const Text('اتصال', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800)),
+              if (rx.connecting) const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+              if (rx.ok) ...[
+                IconButton(
+                  key: const ValueKey('rx_refresh'),
+                  tooltip: 'حدّث القايمة',
+                  onPressed: rx.loadingList ? null : () => Rx.i.refresh(),
+                  icon: rx.loadingList ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)) : Icon(Icons.refresh_rounded, color: kGold),
                 ),
+                IconButton(
+                  key: const ValueKey('rx_disconnect'),
+                  tooltip: 'اقفل الاتصال',
+                  onPressed: () async {
+                    await Rx.i.disconnect();
+                    if (context.mounted) openConnect(context);
+                  },
+                  icon: const Icon(Icons.link_off_rounded, color: kMuted),
+                ),
+              ],
             ],
           ),
           if (rx.ok) ...[
@@ -5341,52 +5728,38 @@ class _HomePageState extends State<HomePage> {
               decoration: BoxDecoration(color: kSurface2, borderRadius: BorderRadius.circular(12), border: Border.all(color: kLine)),
               child: Row(
                 children: [
-                  Icon(Icons.live_tv_rounded, size: 15, color: kGold),
-                  SizedBox(width: 8),
+                  Icon(Icons.live_tv_rounded, size: 18, color: kGold),
+                  const SizedBox(width: 8),
                   Expanded(
                     child: Text(
                       cur == null ? 'مفيش قناة شغالة' : 'شغالة دلوقتي: ${cur.name}',
-                      style: const TextStyle(fontSize: 11.5, color: Colors.white, fontWeight: FontWeight.w600),
+                      style: const TextStyle(fontSize: 13, color: Colors.white, fontWeight: FontWeight.w600),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
-                  if (cur != null) Text('${rx.numOf(cur)}', style: TextStyle(fontSize: 12, color: kGold, fontWeight: FontWeight.w800)),
+                  if (cur != null) Text('${rx.numOf(cur)}', style: TextStyle(fontSize: 15, color: kGold, fontWeight: FontWeight.w800)),
                 ],
               ),
             ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 8), minimumSize: const Size(0, 34)),
-                    onPressed: rx.loadingList ? null : () => Rx.i.refresh(),
-                    icon: const Icon(Icons.refresh_rounded, size: 15),
-                    label: Text(rx.loadingList ? 'بيقرا…' : 'حدّث القايمة', style: const TextStyle(fontSize: 11)),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 8), minimumSize: const Size(0, 34)),
-                    onPressed: () async {
-                      await Rx.i.disconnect();
-                      if (context.mounted) openConnect(context);
-                    },
-                    icon: const Icon(Icons.link_off_rounded, size: 15),
-                    label: const Text('اقفل الاتصال', style: TextStyle(fontSize: 11)),
-                  ),
-                ),
-              ],
-            ),
-            if (rx.chans.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: Text('${rx.tvList.length} قناة تلفزيون · ${rx.radioList.length} راديو · ${rx.listState}',
-                    style: const TextStyle(fontSize: 9.5, color: kMuted)),
-              ),
           ],
+          const SizedBox(height: 12),
+          SizedBox(
+            height: 52,
+            child: FilledButton.icon(
+              key: const ValueKey('rx_primary'),
+              onPressed: rx.connecting ? null : (rx.ok ? () => _open('remote') : () => openConnect(context)),
+              icon: Icon(rx.ok ? Icons.settings_remote_rounded : Icons.wifi_tethering_rounded, size: 22),
+              label: Text(rx.ok ? 'افتح الريموت' : 'اتصل', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+            ),
+          ),
+          if (rx.ok && (rx.loadingList || rx.bgLoad))
+            Padding(padding: const EdgeInsets.only(top: 8), child: Text(rx.readProgress, style: TextStyle(fontSize: 13, color: kGold)))
+          else if (rx.ok && rx.chans.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text('${rx.tvList.length} قناة تلفزيون · ${rx.radioList.length} راديو · ${rx.listState}', style: const TextStyle(fontSize: 13, color: kMuted)),
+            ),
         ],
       ),
     );
@@ -5417,9 +5790,9 @@ class _HomePageState extends State<HomePage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('مكتبة الملفات', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: Colors.white)),
+                const Text('مكتبة الملفات', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white)),
                 const SizedBox(height: 2),
-                Text(sub, style: const TextStyle(fontSize: 9.5, color: kMuted)),
+                Text(sub, style: const TextStyle(fontSize: 12, color: kMuted)),
               ],
             ),
           ),
@@ -5511,7 +5884,7 @@ class _ConnectSheetState extends State<_ConnectSheet> {
             const SizedBox(height: 14),
             const Text('الاتصال بالريسيفر', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: Colors.white)),
             const SizedBox(height: 4),
-            const Text('الريسيفر والموبايل لازم يكونوا على نفس شبكة الواي فاي.', style: TextStyle(fontSize: 10.5, color: kMuted)),
+            const Text('الريسيفر والموبايل لازم يكونوا على نفس شبكة الواي فاي.', style: TextStyle(fontSize: 12, color: kMuted)),
             const SizedBox(height: 12),
             Row(
               children: [
@@ -5521,7 +5894,7 @@ class _ConnectSheetState extends State<_ConnectSheet> {
                     icon: scanning
                         ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
                         : const Icon(Icons.wifi_find_rounded, size: 16),
-                    label: Text(scanning ? 'بيدور… (٦ ثواني)' : 'دوّر في الشبكة', style: const TextStyle(fontSize: 12)),
+                    label: Text(scanning ? 'بيدور… (٦ ثواني)' : 'دوّر في الشبكة', style: const TextStyle(fontSize: 13)),
                   ),
                 ),
               ],
@@ -5548,9 +5921,9 @@ class _ConnectSheetState extends State<_ConnectSheet> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(e.value.model.isEmpty ? 'ريسيفر' : e.value.model,
-                                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.white)),
+                                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white)),
                                   Text('${e.key}${e.value.serial.isEmpty ? '' : ' · S/N ${e.value.serial}'}',
-                                      style: const TextStyle(fontSize: 9.5, color: kMuted)),
+                                      style: const TextStyle(fontSize: 12, color: kMuted)),
                                 ],
                               ),
                             ),
@@ -5605,9 +5978,9 @@ class _ConnectSheetState extends State<_ConnectSheet> {
                             const Icon(Icons.history_rounded, size: 15, color: kMuted),
                             const SizedBox(width: 9),
                             Expanded(
-                              child: Text('${s.label} · ${s.ip}', style: const TextStyle(fontSize: 11.5, color: Colors.white), maxLines: 1, overflow: TextOverflow.ellipsis),
+                              child: Text('${s.label} · ${s.ip}', style: const TextStyle(fontSize: 12, color: Colors.white), maxLines: 1, overflow: TextOverflow.ellipsis),
                             ),
-                            Text(s.serial, style: const TextStyle(fontSize: 9, color: kMuted)),
+                            Text(s.serial, style: const TextStyle(fontSize: 12, color: kMuted)),
                           ],
                         ),
                       ),
@@ -5620,7 +5993,7 @@ class _ConnectSheetState extends State<_ConnectSheet> {
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                 decoration: BoxDecoration(color: kBad.withValues(alpha: 0.12), borderRadius: BorderRadius.circular(12), border: Border.all(color: kBad.withValues(alpha: 0.35))),
-                child: Text(msg!, style: const TextStyle(fontSize: 10.5, color: Color(0xFFFFB4B4), height: 1.45)),
+                child: Text(msg!, style: const TextStyle(fontSize: 12, color: Color(0xFFFFB4B4), height: 1.45)),
               ),
             ],
           ],
@@ -5763,8 +6136,8 @@ class _RemotePageState extends State<RemotePage> {
               ListTile(
                 dense: true,
                 leading: Icon(Icons.live_tv_rounded, size: 18, color: kGold),
-                title: Text(ch.name, textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 12.5, color: Colors.white)),
-                trailing: Text('${Rx.i.numOf(ch)}', style: const TextStyle(fontSize: 11, color: kMuted)),
+                title: Text(ch.name, textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 13, color: Colors.white)),
+                trailing: Text('${Rx.i.numOf(ch)}', style: const TextStyle(fontSize: 12, color: kMuted)),
                 onTap: () {
                   Navigator.pop(sc);
                   _voiceLearn(c.heard, ch);
@@ -5779,7 +6152,7 @@ class _RemotePageState extends State<RemotePage> {
                   voice(lang: useLang);
                 },
                 icon: const Icon(Icons.mic_rounded, size: 18),
-                label: const Text('اسمع تاني', style: TextStyle(fontSize: 12)),
+                label: const Text('اسمع تاني', style: TextStyle(fontSize: 13)),
               ),
             ),
           ]),
@@ -5823,7 +6196,7 @@ class _RemotePageState extends State<RemotePage> {
               const SizedBox(height: 12),
               const Text('اسحب في أي اتجاه = الأسهم', style: TextStyle(fontSize: 15, color: Colors.white)),
               const SizedBox(height: 4),
-              const Text('دوسة = OK  •  دوستين = خروج  •  ضغطة طويلة = القايمة', style: TextStyle(fontSize: 12, color: kMuted)),
+              const Text('دوسة = OK  •  دوستين = خروج  •  ضغطة طويلة = القايمة', style: TextStyle(fontSize: 13, color: kMuted)),
             ]),
           ),
         ),
@@ -5865,10 +6238,10 @@ class _RemotePageState extends State<RemotePage> {
           }
         },
         itemBuilder: (c) => [
-          const PopupMenuItem(value: 'voice', child: Text('أمر صوتي', style: TextStyle(fontSize: 12.5))),
-          PopupMenuItem(value: 'lang', child: Text(voiceLang == 'en-US' ? 'لغة الصوت: English ← خليها عربي' : 'لغة الصوت: عربي ← خليها English', style: const TextStyle(fontSize: 12.5))),
-          PopupMenuItem(value: 'pad', child: Text(touchpad ? 'رجّع الزراير' : 'تاتش باد', style: const TextStyle(fontSize: 12.5))),
-          PopupMenuItem(value: 'notif', child: Text(notifRemoteOn ? 'شيل الريموت من الإشعارات' : 'ريموت في الإشعارات', style: const TextStyle(fontSize: 12.5))),
+          const PopupMenuItem(value: 'voice', child: Text('أمر صوتي', style: TextStyle(fontSize: 13))),
+          PopupMenuItem(value: 'lang', child: Text(voiceLang == 'en-US' ? 'لغة الصوت: English ← خليها عربي' : 'لغة الصوت: عربي ← خليها English', style: const TextStyle(fontSize: 13))),
+          PopupMenuItem(value: 'pad', child: Text(touchpad ? 'رجّع الزراير' : 'تاتش باد', style: const TextStyle(fontSize: 13))),
+          PopupMenuItem(value: 'notif', child: Text(notifRemoteOn ? 'شيل الريموت من الإشعارات' : 'ريموت في الإشعارات', style: const TextStyle(fontSize: 13))),
         ],
       );
 
@@ -5914,7 +6287,7 @@ class _RemotePageState extends State<RemotePage> {
               ListTile(
                 dense: true,
                 leading: Icon(e.radio ? Icons.radio_rounded : Icons.live_tv_rounded, size: 18, color: kGold),
-                title: Text(e.name, style: const TextStyle(fontSize: 12.5, color: Colors.white)),
+                title: Text(e.name, style: const TextStyle(fontSize: 13, color: Colors.white)),
                 onTap: () async {
                   Navigator.of(c).pop();
                   final ch = Rx.i.chans.where((x) => x.id == e.id).firstOrNull;
@@ -5953,12 +6326,12 @@ class _RemotePageState extends State<RemotePage> {
                     Expanded(
                       child: Text(
                         rx.ok ? (cur == null ? (rx.info?.model ?? 'متصل') : '${rx.numOf(cur)} · ${cur.name}') : 'مفيش ريسيفر متوصل — دوس هنا',
-                        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.white),
+                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                       ),
                     ),
-                    Text(last.isEmpty ? '' : '↑ $last', style: TextStyle(fontSize: 9.5, color: kGold)),
+                    Text(last.isEmpty ? '' : '↑ $last', style: TextStyle(fontSize: 12, color: kGold)),
                     if (rx.ok)
                       IconButton(
                         visualDensity: VisualDensity.compact,
@@ -5981,7 +6354,7 @@ class _RemotePageState extends State<RemotePage> {
               padding: EdgeInsets.fromLTRB(16, 2, 16, 8),
               child: Text(
                 'الأرقام ورا 123 · الباقي (فوليم وتشغيل ومؤقتات والألوان) ورا MORE · RECALL مطوّل = آخر القنوات',
-                style: TextStyle(fontSize: 9.5, color: kMuted),
+                style: TextStyle(fontSize: 12, color: kMuted),
                 textAlign: TextAlign.center,
               ),
             ),
@@ -6292,7 +6665,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
                     Padding(
                       padding: const EdgeInsets.only(left: 6),
                       child: ChoiceChip(
-                        label: Text(_filters[i], style: const TextStyle(fontSize: 11)),
+                        label: Text(_filters[i], style: const TextStyle(fontSize: 12)),
                         selected: filter == i,
                         onSelected: (_) => setState(() => filter = i),
                       ),
@@ -6311,7 +6684,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
                     Padding(
                       padding: const EdgeInsets.only(left: 6),
                       child: ChoiceChip(
-                        label: const Text('كل الأقمار', style: TextStyle(fontSize: 11)),
+                        label: const Text('كل الأقمار', style: TextStyle(fontSize: 12)),
                         selected: satSel < 0,
                         onSelected: (_) => _pickSat(-1),
                       ),
@@ -6322,7 +6695,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
                         child: GestureDetector(
                           onLongPress: () => _satMenu(context, rx, st),
                           child: ChoiceChip(
-                            label: Text('${_favs(rx).contains(st.index) ? '☆ ' : ''}${satDisplay(satNamesRead(rx.snKey), st)}', style: const TextStyle(fontSize: 11)),
+                            label: Text('${_favs(rx).contains(st.index) ? '☆ ' : ''}${satDisplay(satNamesRead(rx.snKey), st)}', style: const TextStyle(fontSize: 12)),
                             selected: satSel == st.index,
                             onSelected: (_) => _pickSat(st.index),
                           ),
@@ -6335,10 +6708,10 @@ class _ChannelsPageState extends State<ChannelsPage> {
               padding: const EdgeInsets.fromLTRB(16, 6, 16, 4),
               child: Row(
                 children: [
-                  Text('${list.length} قناة', style: const TextStyle(fontSize: 10, color: kMuted)),
+                  Text('${list.length} قناة', style: const TextStyle(fontSize: 12, color: kMuted)),
                   const Spacer(),
-                  Text(rx.listState, style: const TextStyle(fontSize: 10, color: kMuted)),
-                  if (rx.parked) const Text(' · مفصول مؤقتاً', style: TextStyle(fontSize: 10, color: kMuted)),
+                  Flexible(child: Text(rx.loadingList || rx.bgLoad ? rx.readProgress : rx.listState, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 13, color: rx.loadingList || rx.bgLoad ? kGold : kMuted))),
+                  if (rx.parked) const Text(' · مفصول مؤقتاً', style: TextStyle(fontSize: 12, color: kMuted)),
                   const SizedBox(width: 4),
                   _moreMenu(context, rx),
                   const SizedBox(width: 4),
@@ -6351,20 +6724,34 @@ class _ChannelsPageState extends State<ChannelsPage> {
                 ],
               ),
             ),
+            if ((rx.loadingList || rx.bgLoad) && rx.listTotal > 0)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: LinearProgressIndicator(value: (rx.listGot / rx.listTotal).clamp(0.0, 1.0), minHeight: 3, color: kGold, backgroundColor: kSurface2),
+              ),
             Expanded(
               child: list.isEmpty
-                  ? Center(
-                      child: Padding(
-                        padding: const EdgeInsets.all(24),
-                        child: Text(
-                          _cur.isEmpty
-                              ? 'القايمة فاضية${rx.listNote.isEmpty ? '' : '\n${rx.listNote}'}'
-                              : 'مفيش قناة بالفلتر ده',
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(fontSize: 12, color: kMuted, height: 1.6),
-                        ),
-                      ),
-                    )
+                  ? ListView(padding: const EdgeInsets.all(16), children: [
+                      if (rx.loadingList)
+                        EmptyCard(icon: Icons.downloading_rounded, title: rx.readProgress, body: 'القنوات بتظهر أول بأول وهي بتتقري من الريسيفر.')
+                      else if (_cur.isEmpty)
+                        EmptyCard(
+                            icon: Icons.tv_off_rounded,
+                            title: 'القايمة فاضية',
+                            body: rx.listNote.isEmpty ? 'الريسيفر مرجّعش قنوات. اتأكد إنه شغّال وحدّث تاني.' : rx.listNote,
+                            action: 'حدّث القايمة',
+                            onAction: () => Rx.i.refresh())
+                      else
+                        EmptyCard(
+                            icon: Icons.filter_alt_off_rounded,
+                            title: 'مفيش قناة بالفلتر ده',
+                            body: q.trim().isEmpty ? 'جرّب فلتر تاني أو اعرض كل القنوات.' : 'مفيش قناة اسمها فيه «${q.trim()}» هنا.',
+                            action: filter != 0 || satSel >= 0 ? 'اعرض الكل' : null,
+                            onAction: () => setState(() {
+                                  filter = 0;
+                                  satSel = -1;
+                                })),
+                    ])
                   : NotificationListener<ScrollNotification>(
                       onNotification: _onListNote,
                       child: ListView.builder(
@@ -6400,14 +6787,14 @@ class _ChannelsPageState extends State<ChannelsPage> {
               children: [
                 SizedBox(
                   width: 34,
-                  child: Text('${rx.numOf(ch)}', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: on ? kGold : kMuted)),
+                  child: Text('${rx.numOf(ch)}', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: on ? kGold : kMuted)),
                 ),
                 Icon(ch.radio ? Icons.radio_rounded : Icons.live_tv_rounded, size: 14, color: on ? kGold : const Color(0xFF7D8595)),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
                     ch.name.isEmpty ? '(بدون اسم)' : ch.name,
-                    style: const TextStyle(fontSize: 12, color: Colors.white, fontWeight: FontWeight.w600),
+                    style: const TextStyle(fontSize: 13, color: Colors.white, fontWeight: FontWeight.w600),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -6429,7 +6816,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
         margin: const EdgeInsets.only(right: 4),
         padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
         decoration: BoxDecoration(color: c.withValues(alpha: 0.16), borderRadius: BorderRadius.circular(5)),
-        child: Text(t, style: TextStyle(fontSize: 8, fontWeight: FontWeight.w700, color: c)),
+        child: Text(t, style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: c)),
       );
 
   /// تشغيل القناة جوه التطبيق: بنجيب رابط البث من الريسيفر وبعدين بنفتح المشغل
@@ -6529,10 +6916,10 @@ class _ChannelsPageState extends State<ChannelsPage> {
           }
         },
         itemBuilder: (c) => const [
-          PopupMenuItem(value: 'jump', child: Text('فين القناة الشغالة؟', style: TextStyle(fontSize: 12.5))),
-          PopupMenuItem(value: 'sort', child: Text('رتّب القنوات على الريسيفر', style: TextStyle(fontSize: 12.5))),
-          PopupMenuItem(value: 'export', child: Text('احفظ ملف القنوات', style: TextStyle(fontSize: 12.5))),
-          PopupMenuItem(value: 'groups', child: Text('المجموعات والإعدادات', style: TextStyle(fontSize: 12.5))),
+          PopupMenuItem(value: 'jump', child: Text('فين القناة الشغالة؟', style: TextStyle(fontSize: 13))),
+          PopupMenuItem(value: 'sort', child: Text('رتّب القنوات على الريسيفر', style: TextStyle(fontSize: 13))),
+          PopupMenuItem(value: 'export', child: Text('احفظ ملف القنوات', style: TextStyle(fontSize: 13))),
+          PopupMenuItem(value: 'groups', child: Text('المجموعات والإعدادات', style: TextStyle(fontSize: 13))),
         ],
       );
 
@@ -6553,7 +6940,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
           child: ListView(shrinkWrap: true, children: [
             Padding(padding: const EdgeInsets.fromLTRB(16, 14, 16, 6), child: Hdr(radio ? 'ترتيب قنوات الراديو' : 'ترتيب قنوات التلفزيون')),
             for (var k = 0; k < types.length; k++)
-              ListTile(dense: true, title: Text(types[k], style: const TextStyle(fontSize: 12.5, color: Colors.white)), trailing: k == cur ? Icon(Icons.check_rounded, color: kGold) : null, onTap: () => Navigator.pop(c, k)),
+              ListTile(dense: true, title: Text(types[k], style: const TextStyle(fontSize: 13, color: Colors.white)), trailing: k == cur ? Icon(Icons.check_rounded, color: kGold) : null, onTap: () => Navigator.pop(c, k)),
           ]),
         ),
       );
@@ -6609,7 +6996,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
               child: Text('قناة ${Rx.i.numOf(ch)} · ${ch.radio ? 'راديو' : 'تلفزيون'}${ch.hd ? ' · HD' : ''}',
-                  style: const TextStyle(fontSize: 10, color: kMuted)),
+                  style: const TextStyle(fontSize: 12, color: kMuted)),
             ),
             _act(c, Icons.play_circle_outline_rounded, 'شغّل على الموبايل', () {
               Navigator.of(c).pop();
@@ -6667,7 +7054,7 @@ class _ChannelsPageState extends State<ChannelsPage> {
   Widget _act(BuildContext c, IconData ic, String t, VoidCallback f, {bool danger = false}) => ListTile(
         dense: true,
         leading: Icon(ic, size: 18, color: danger ? kBad : kGold),
-        title: Text(t, style: TextStyle(fontSize: 12.5, color: danger ? kBad : Colors.white)),
+        title: Text(t, style: TextStyle(fontSize: 13, color: danger ? kBad : Colors.white)),
         onTap: f,
       );
 
@@ -6747,18 +7134,18 @@ class _ChannelsPageState extends State<ChannelsPage> {
               ListTile(
                 dense: true,
                 leading: Icon(Icons.arrow_upward_rounded, size: 18, color: kGold),
-                title: Text('فوق «${up.name}»', style: TextStyle(fontSize: 12.5)),
+                title: Text('فوق «${up.name}»', style: TextStyle(fontSize: 13)),
                 onTap: () => Navigator.of(c).pop(up),
               ),
             if (down != null)
               ListTile(
                 dense: true,
                 leading: Icon(Icons.arrow_downward_rounded, size: 18, color: kGold),
-                title: Text('تحت «${down.name}»', style: TextStyle(fontSize: 12.5)),
+                title: Text('تحت «${down.name}»', style: TextStyle(fontSize: 13)),
                 onTap: () => Navigator.of(c).pop(down),
               ),
             if (up == null && down == null)
-              const Padding(padding: EdgeInsets.all(16), child: Text('مفيش قناة تانية تتحرك ناحيتها', style: TextStyle(fontSize: 12, color: kMuted))),
+              const Padding(padding: EdgeInsets.all(16), child: Text('مفيش قناة تانية تتحرك ناحيتها', style: TextStyle(fontSize: 13, color: kMuted))),
             const SizedBox(height: 8),
           ],
         ),
@@ -6843,7 +7230,7 @@ Widget _needRx(BuildContext context) => Center(
             const SizedBox(height: 12),
             const Text('محتاج يتوصل بالريسيفر الأول', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: Colors.white)),
             const SizedBox(height: 6),
-            const Text('الموبايل والريسيفر على نفس شبكة الواي فاي.', style: TextStyle(fontSize: 11, color: kMuted), textAlign: TextAlign.center),
+            const Text('الموبايل والريسيفر على نفس شبكة الواي فاي.', style: TextStyle(fontSize: 12, color: kMuted), textAlign: TextAlign.center),
             const SizedBox(height: 14),
             FilledButton(onPressed: () => openConnect(context), child: const Text('اتصل بالريسيفر')),
           ],
@@ -10078,6 +10465,14 @@ class _EditorPageState extends State<EditorPage> {
             ],
           ),
         ),
+        if (_selMode && (_tab == 0 || _tab == 1))
+          _selTools(
+              undo: d.canUndo
+                  ? () => setState(() {
+                        d.undo();
+                        _sel.clear();
+                      })
+                  : null),
         _saveBar(d),
       ],
     );
@@ -10491,80 +10886,42 @@ class _EditorPageState extends State<EditorPage> {
   Widget _selBar() {
     final n = _sel.length;
     return Padding(
+      key: const ValueKey('ed_selbar'),
       padding: const EdgeInsets.only(bottom: 8),
       child: Card2(
-        pad: const EdgeInsets.fromLTRB(10, 6, 10, 8),
+        pad: const EdgeInsets.fromLTRB(10, 2, 4, 2),
         color: kGold.withValues(alpha: 0.10),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+        child: Row(
           children: [
-            Row(
-              children: [
-                Icon(Icons.checklist_rounded, size: 16, color: kGold),
-                const SizedBox(width: 6),
-                Expanded(child: Text('$n قناة محددة', style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: Colors.white))),
-                TextButton(onPressed: _selAll, child: const Text('الكل', style: TextStyle(fontSize: 11))),
-                IconButton(
-                  onPressed: _clearSel,
-                  icon: const Icon(Icons.close_rounded, size: 18),
-                  tooltip: 'إلغاء التحديد',
-                  visualDensity: VisualDensity.compact,
-                ),
-              ],
-            ),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton.icon(
-                onPressed: n == 0 ? null : _bulkRenameDlg,
-                icon: const Icon(Icons.drive_file_rename_outline_rounded, size: 16),
-                label: const Text('غيّر أسماء المحدد', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
-              ),
-            ),
-            if (_cdx == null) ...[
-              const SizedBox(height: 6),
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: n == 0 ? null : () => _bulkFav(true),
-                      icon: const Icon(Icons.star_rounded, size: 15),
-                      label: const Text('مفضلة', style: TextStyle(fontSize: 11)),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: n == 0 ? null : () => _bulkFav(false),
-                      icon: const Icon(Icons.star_border_rounded, size: 15),
-                      label: const Text('شيل المفضلة', style: TextStyle(fontSize: 11)),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: n == 0 ? null : _bulkDelete,
-                      icon: const Icon(Icons.delete_outline_rounded, size: 15),
-                      label: const Text('احذف المحدد', style: TextStyle(fontSize: 11)),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: n == 0 ? null : _bulkMoveTo,
-                      icon: const Icon(Icons.swap_vert_rounded, size: 15),
-                      label: const Text('انقل لمكان', style: TextStyle(fontSize: 11)),
-                    ),
-                  ),
-                ],
-              ),
-            ],
+            Icon(Icons.checklist_rounded, size: 20, color: kGold),
+            const SizedBox(width: 6),
+            Expanded(child: Text('متحدد $n', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: kGold))),
+            TextButton(onPressed: _selAll, child: const Text('الكل', style: TextStyle(fontSize: 13))),
+            IconButton(onPressed: _clearSel, icon: const Icon(Icons.close_rounded, size: 22), tooltip: 'إلغاء التحديد'),
           ],
         ),
       ),
+    );
+  }
+
+  /// الأدوات تحت (نفس الأفعال القديمة) — في ملف cdx التسمية بس زي الأول
+  Widget _selTools({required VoidCallback? undo}) {
+    final n = _sel.length;
+    final bin = _cdx == null;
+    return SelToolbar(
+      key: const ValueKey('ed_seltools'),
+      items: [
+        (Icons.swap_vert_rounded, 'نقل', bin && n > 0 ? _bulkMoveTo : null, false),
+        (Icons.drive_file_rename_outline_rounded, 'تسمية', n > 0 ? _bulkRenameDlg : null, false),
+        (Icons.delete_outline_rounded, 'مسح', bin && n > 0 ? _bulkDelete : null, true),
+        (Icons.undo_rounded, 'تراجع', undo, false),
+      ],
+      onMore: !bin
+          ? null
+          : () => selMoreSheet(context, [
+                (Icons.star_rounded, 'مفضلة', n == 0 ? null : () => _bulkFav(true)),
+                (Icons.star_border_rounded, 'شيل المفضلة', n == 0 ? null : () => _bulkFav(false)),
+              ]),
     );
   }
 
@@ -10782,6 +11139,14 @@ class _EditorPageState extends State<EditorPage> {
             ],
           ),
         ),
+        if (_selMode && (_tab == 0 || _tab == 1))
+          _selTools(
+              undo: d.canUndo
+                  ? () => setState(() {
+                        d.undo();
+                        _sel.clear();
+                      })
+                  : null),
         _cdxSaveBar(d),
       ],
     );
@@ -18043,7 +18408,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
       return;
     }
     setState(() {
-      plan = _within((l) => chBlockMove(l, sel, v));
+      plan = _pu(_within((l) => chBlockMove(l, sel, v)));
       _clearSearch(); // chsearch: يشوف النتيجة في مكانها
     });
     _jumpToFirstSel();
@@ -18259,7 +18624,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   /// v-ch2: انقل المتحدد لأول القايمة (نفس طريق «نقل» لرقم 1)
   Future<void> _moveTop() async {
     if (sel.isEmpty) return;
-    setState(() => plan = _within((l) => chBlockMove(l, sel, 1)));
+    setState(() => plan = _pu(_within((l) => chBlockMove(l, sel, 1))));
     if (movesCount == 0) {
       toast(context, 'هما أصلاً في أول القايمة');
       return;
@@ -18928,7 +19293,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   // ---------- حركات صغيرة ----------
   Future<void> _moveBottom() async {
     if (sel.isEmpty) return;
-    setState(() => plan = _within((l) => chMoveBottom(l, sel)));
+    setState(() => plan = _pu(_within((l) => chMoveBottom(l, sel))));
     if (movesCount == 0) {
       toast(context, 'هما أصلاً في آخر القايمة');
       return;
@@ -19103,67 +19468,61 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   }
 
   Widget _selBar() => Container(
+        key: const ValueKey('org_selbar'),
         margin: const EdgeInsets.fromLTRB(10, 0, 10, 6),
-        padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
+        padding: const EdgeInsets.fromLTRB(10, 2, 4, 2),
         decoration: BoxDecoration(color: kSurface2, borderRadius: BorderRadius.circular(12), border: Border.all(color: kGold.withValues(alpha: 0.5))),
-        child: Column(children: [
-          Row(children: [
-            Expanded(child: Text('متحدد: ${sel.length} من ${_view.length}', style: TextStyle(fontWeight: FontWeight.w800, color: kGold))),
-            TextButton(onPressed: busy ? null : () => setState(() => sel.addAll((_filterOn ? _shownRows().map((r) => r.$2) : _view).map((c) => c.id))), child: Text('الكل')),
-            TextButton(onPressed: busy || sel.isEmpty ? null : () => setState(() { sel.clear(); _onlySel = false; }), child: const Text('ولا حاجة')),
-            IconButton(tooltip: 'اختيار سريع', onPressed: busy ? null : _quickSelect, icon: Icon(Icons.checklist_rounded, color: kGold)),
-          ]),
-          Row(children: [
-            Expanded(child: FilledButton.icon(onPressed: busy || sel.isEmpty ? null : _moveSelected, icon: const Icon(Icons.drive_file_move_rounded), label: const Text('نقل'))),
-            const SizedBox(width: 6),
-            Expanded(child: OutlinedButton.icon(onPressed: busy || sel.isEmpty ? null : _moveTop, icon: const Icon(Icons.vertical_align_top_rounded, size: 18), label: FittedBox(child: Text(_sub ? 'لأول القمر' : 'لأول القايمة')))),
-            const SizedBox(width: 6),
-            Expanded(
-              child: OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(foregroundColor: kBad),
-                onPressed: busy || sel.isEmpty ? null : _deleteSelected,
-                icon: const Icon(Icons.delete_outline_rounded),
-                label: const Text('مسح'),
-              ),
-            ),
-          ]),
-          const SizedBox(height: 4),
-          Row(children: [
-            Expanded(child: OutlinedButton.icon(onPressed: busy || sel.isEmpty ? null : _renameSelected, icon: const Icon(Icons.drive_file_rename_outline_rounded, size: 18), label: const FittedBox(child: Text('الأسامي')))),
-            const SizedBox(width: 6),
-            Expanded(child: OutlinedButton.icon(onPressed: busy || sel.isEmpty ? null : _lockSelected, icon: const Icon(Icons.lock_outline_rounded, size: 18), label: const FittedBox(child: Text('قفل/فتح')))),
-            const SizedBox(width: 6),
-            Expanded(child: OutlinedButton.icon(onPressed: busy || _view.isEmpty ? null : _duplicates, icon: const Icon(Icons.content_copy_rounded, size: 18), label: const FittedBox(child: Text('المكرر')))),
-          ]),
-          const SizedBox(height: 4),
-          Row(children: [
-            Expanded(child: OutlinedButton.icon(onPressed: busy || sel.isEmpty ? null : _moveBottom, icon: const Icon(Icons.vertical_align_bottom_rounded, size: 18), label: FittedBox(child: Text(_sub ? 'لآخر القمر' : 'لآخر القايمة')))),
-            const SizedBox(width: 6),
-            Expanded(child: OutlinedButton.icon(onPressed: busy || sel.isEmpty ? null : () => _step(true), icon: const Icon(Icons.arrow_upward_rounded, size: 18), label: const FittedBox(child: Text('خطوة لفوق')))),
-            const SizedBox(width: 6),
-            Expanded(child: OutlinedButton.icon(onPressed: busy || sel.isEmpty ? null : () => _step(false), icon: const Icon(Icons.arrow_downward_rounded, size: 18), label: const FittedBox(child: Text('خطوة لتحت')))),
-          ]),
-          if (_file) ...[
-            const SizedBox(height: 4),
-            Row(children: [
-              Expanded(child: OutlinedButton.icon(onPressed: busy || sel.isEmpty ? null : () => _fileFlag('Skip'), icon: const Icon(Icons.skip_next_rounded, size: 18), label: const FittedBox(child: Text('تخطي/رجّع')))),
-              const SizedBox(width: 6),
-              Expanded(child: OutlinedButton.icon(onPressed: busy || sel.isEmpty ? null : () => _fileFlag('Hide'), icon: const Icon(Icons.visibility_off_rounded, size: 18), label: const FittedBox(child: Text('إخفاء/إظهار (تجريبي)')))),
-            ]),
-          ] else ...[
-            // chedit6: باينين بس رمادي — بالملف بس
-            const SizedBox(height: 4),
-            Row(children: [
-              Expanded(
-                  child: OutlinedButton.icon(
-                      style: OutlinedButton.styleFrom(foregroundColor: kMuted, side: BorderSide(color: kMuted.withValues(alpha: 0.3))),
-                      onPressed: busy ? null : () => chFileOnlyDialog(context, 'تخطي / إخفاء', note: 'التخطي والإخفاء بالملف والفلاشة بس — الريسيفر مش بيقبله بالشبكة'),
-                      icon: const Icon(Icons.usb_rounded, size: 18),
-                      label: const FittedBox(child: Text('تخطي / إخفاء — بالملف بس')))),
-            ]),
-          ],
+        child: Row(children: [
+          Expanded(child: Text('متحدد ${sel.length} من ${_view.length}', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: kGold))),
+          TextButton(onPressed: busy ? null : () => setState(() => sel.addAll((_filterOn ? _shownRows().map((r) => r.$2) : _view).map((c) => c.id))), child: const Text('الكل')),
+          TextButton(onPressed: busy || sel.isEmpty ? null : () => setState(() { sel.clear(); _onlySel = false; }), child: const Text('ولا حاجة')),
+          IconButton(tooltip: 'اختيار سريع', onPressed: busy ? null : _quickSelect, icon: Icon(Icons.checklist_rounded, color: kGold)),
         ]),
       );
+
+  /// الأدوات تحت (نفس الأفعال اللي كانت فوق بالظبط — اتنقلت بس)
+  Widget _selTools() {
+    final none = busy || sel.isEmpty;
+    return SelToolbar(
+      key: const ValueKey('org_seltools'),
+      items: [
+        (Icons.drive_file_move_rounded, 'نقل', none ? null : _moveSelected, false),
+        (Icons.drive_file_rename_outline_rounded, 'تسمية', none ? null : _renameSelected, false),
+        (Icons.delete_outline_rounded, 'مسح', none ? null : _deleteSelected, true),
+        (Icons.undo_rounded, 'تراجع', busy || _planUndo.isEmpty ? null : _undoStep, false),
+      ],
+      onMore: busy
+          ? null
+          : () => selMoreSheet(context, [
+                (Icons.vertical_align_top_rounded, _sub ? 'لأول القمر' : 'لأول القايمة', sel.isEmpty ? null : _moveTop),
+                (Icons.vertical_align_bottom_rounded, _sub ? 'لآخر القمر' : 'لآخر القايمة', sel.isEmpty ? null : _moveBottom),
+                (Icons.arrow_upward_rounded, 'خطوة لفوق', sel.isEmpty ? null : () => _step(true)),
+                (Icons.arrow_downward_rounded, 'خطوة لتحت', sel.isEmpty ? null : () => _step(false)),
+                (Icons.lock_outline_rounded, 'قفل/فتح', sel.isEmpty ? null : _lockSelected),
+                (Icons.content_copy_rounded, 'المكرر', _view.isEmpty ? null : _duplicates),
+                if (_file) ...[
+                  (Icons.skip_next_rounded, 'تخطي/رجّع', sel.isEmpty ? null : () => _fileFlag('Skip')),
+                  (Icons.visibility_off_rounded, 'إخفاء/إظهار (تجريبي)', sel.isEmpty ? null : () => _fileFlag('Hide')),
+                ] else
+                  (Icons.usb_rounded, 'تخطي / إخفاء — بالملف بس', () => chFileOnlyDialog(context, 'تخطي / إخفاء', note: 'التخطي والإخفاء بالملف والفلاشة بس — الريسيفر مش بيقبله بالشبكة')),
+              ]),
+    );
+  }
+
+  // تراجع خطوة واحدة في ترتيب الخطة (قبل «طبّق») — بيرجّع الترتيب بس
+  final List<List<String>> _planUndo = [];
+  List<StbChannel> _pu(List<StbChannel> next) {
+    _planUndo.add(_idsOf(plan));
+    if (_planUndo.length > 30) _planUndo.removeAt(0);
+    return next;
+  }
+
+  void _undoStep() {
+    if (_planUndo.isEmpty) return;
+    final ids = _planUndo.removeLast();
+    setState(() => plan = chOrderByIds(plan, ids));
+    AppLog.add('SORT', 'تراجع خطوة → الخطة $movesCount حركة');
+  }
 
   /// [from]/[to] = أماكن في القايمة الظاهرة (القمر لوحده أو كل القنوات)
   void _moveTo(int from, int to) {
@@ -19234,7 +19593,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     if (r == 'rx') {
       await _receiverSort();
     } else {
-      setState(() => plan = _within((l) => chSorted(l, arabicFirst: r == 'ar')));
+      setState(() => plan = _pu(_within((l) => chSorted(l, arabicFirst: r == 'ar'))));
       toast(context, 'الخطة اتغيرت. راجعها ودوس «${_file ? 'طبّق' : 'طبّق على الريسيفر'}» تحت');
     }
   }
@@ -19265,7 +19624,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
     switch (r) {
       case 'ar':
       case 'en':
-        setState(() => plan = _within((l) => chSorted(l, arabicFirst: r == 'ar')));
+        setState(() => plan = _pu(_within((l) => chSorted(l, arabicFirst: r == 'ar'))));
         toast(context, 'الخطة اتغيرت. راجعها ودوس «${_file ? 'طبّق' : 'طبّق على الريسيفر'}» تحت');
       case 'cat':
         return _sortCats();
@@ -19705,6 +20064,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   bool _leaveOk = false;
   void _undoAll() {
     AppLog.add('SORT', 'تراجع عن الكل ($movesCount حركة اتلغت)');
+    _planUndo.clear();
     setState(() => plan = [...orig]);
   }
 
@@ -19741,7 +20101,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
   void _setPlan(List<StbChannel> next, String what) {
     final before = movesCount;
     final same = listEquals(_idsOf(next), _idsOf(plan)) && next.length == plan.length && [for (var i = 0; i < next.length; i++) identical(next[i], plan[i])].every((x) => x);
-    setState(() => plan = next);
+    setState(() => plan = _pu(next));
     final after = movesCount;
     AppLog.add('SORT', '$what${_sub ? ' • قمر $viewName' : ''} → الخطة $after حركة (كانت $before)${same ? ' • مفيش تغيير' : ''}');
     if (same) {
@@ -20195,6 +20555,7 @@ class _ChannelOrganizerPageState extends State<ChannelOrganizerPage> {
             : Column(children: [
                 if (_editLock) chEditLockBanner(context, widget.gm, after: _checkEditLock),
                 Expanded(child: view == null ? _hubBody() : _listBody(mc)),
+                if (selMode && view != null) _selTools(),
                 if (busy)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
@@ -24388,7 +24749,9 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       case 'organizer':
         final gmo = Rx.i.client;
         if (gmo == null) {
-          return const Center(child: Padding(padding: EdgeInsets.all(24), child: Text('اتصل بالريسيفر الأول من تبويب القنوات', style: TextStyle(fontSize: 13, color: kMuted))));
+          return ListView(padding: const EdgeInsets.all(16), children: [
+            EmptyCard(icon: Icons.router_outlined, title: 'محتاج يتوصل بالريسيفر الأول', body: 'المنظم بيقرا القايمة من الريسيفر ويرتّبها عليه.', action: 'اتصل بالريسيفر', onAction: () => openConnect(context)),
+          ]);
         }
         return FreshGate(builder: () => ChannelOrganizerPage(
           gm: gmo,
@@ -24439,7 +24802,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
 
   void _moreSheet(BuildContext context) {
     final items = <(String, IconData, String, String)>[
-      ('library', Icons.video_library_rounded, 'المكتبة', 'الملفات الجاهزة'),
+      ('organizer', Icons.tune_rounded, 'المنظم', 'ترتيب وتصنيف'),
       ('editor', Icons.edit_document, 'المحرر', 'ملف القنوات'),
       ('cleanup', Icons.cleaning_services_rounded, 'تنضيف', 'مكرر وتسمية'),
       ('sats', Icons.satellite_alt_rounded, 'الأقمار', 'ترددات وضبط طبق'),
@@ -24470,12 +24833,12 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                 physics: const NeverScrollableScrollPhysics(),
                 mainAxisSpacing: 8,
                 crossAxisSpacing: 8,
-                childAspectRatio: 1.05,
+                childAspectRatio: 0.95,
                 children: [
                   for (final it in items)
                     Material(
-                      color: kSurface2,
-                      borderRadius: BorderRadius.circular(14),
+                      color: it.$1 == sec ? kGold.withValues(alpha: 0.16) : kSurface2,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14), side: BorderSide(color: it.$1 == sec ? kGold : Colors.transparent)),
                       child: InkWell(
                         borderRadius: BorderRadius.circular(14),
                         onTap: () {
@@ -24485,10 +24848,10 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                         child: Column(
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
-                            Icon(it.$2, size: 22, color: kGold),
+                            Icon(it.$2, size: 26, color: kGold),
                             const SizedBox(height: 6),
-                            Text(it.$3, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: Colors.white)),
-                            Text(it.$4, style: const TextStyle(fontSize: 8, color: kMuted), maxLines: 1, overflow: TextOverflow.ellipsis),
+                            Text(it.$3, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white)),
+                            Text(it.$4, style: const TextStyle(fontSize: 12, color: kMuted), maxLines: 1, overflow: TextOverflow.ellipsis),
                           ],
                         ),
                       ),
@@ -24503,13 +24866,17 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   }
 }
 
+/// «المزيد» بيتلوّن بس لأقسامه (مش المكتبة — ليها تبويب لوحدها)
+bool navMoreActive(String sec) => _NavBar.moreSections.contains(sec);
+
 class _NavBar extends StatelessWidget {
   final String current;
   final void Function(String) onPick;
   final VoidCallback onMore;
   const _NavBar({required this.current, required this.onPick, required this.onMore});
 
-  static const _moreSections = {'cleanup', 'library', 'editor', 'sats', 'security', 'playback', 'settings'};
+  // المكتبة ليها تبويب لوحدها — مكانتش تتلوّن مع «المزيد» (كانوا الاتنين بينوّروا مع بعض)
+  static const moreSections = {'cleanup', 'organizer', 'editor', 'sats', 'security', 'playback', 'settings'};
 
   @override
   Widget build(BuildContext context) {
@@ -24528,7 +24895,7 @@ class _NavBar extends StatelessWidget {
       child: SafeArea(
         top: false,
         child: SizedBox(
-          height: 62,
+          height: 66,
           child: Row(
             mainAxisAlignment: MainAxisAlignment.spaceAround,
             children: [
@@ -24537,14 +24904,20 @@ class _NavBar extends StatelessWidget {
                   child: InkWell(
                     onTap: it.$1 == 'more' ? onMore : () => onPick(it.$1),
                     child: Builder(builder: (c) {
-                      final active = it.$1 == 'more' ? _moreSections.contains(current) : current == it.$1;
-                      final col = active ? kGold : const Color(0xFF7D8595);
+                      final active = it.$1 == 'more' ? moreSections.contains(current) : current == it.$1;
+                      final col = active ? kGold : const Color(0xFF9AA1AE);
                       return Column(
+                        key: ValueKey('nav_${it.$1}${active ? '_on' : ''}'),
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          Icon(it.$2, size: 21, color: col),
+                          AnimatedContainer(
+                            duration: const Duration(milliseconds: 180),
+                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 3),
+                            decoration: BoxDecoration(color: active ? kGold.withValues(alpha: 0.18) : Colors.transparent, borderRadius: BorderRadius.circular(16)),
+                            child: Icon(it.$2, size: 24, color: col),
+                          ),
                           const SizedBox(height: 3),
-                          Text(it.$3, style: TextStyle(fontSize: 9.5, color: col, fontWeight: active ? FontWeight.w700 : FontWeight.w500)),
+                          Text(it.$3, maxLines: 1, style: TextStyle(fontSize: 11, color: col, fontWeight: active ? FontWeight.w800 : FontWeight.w500)),
                         ],
                       );
                     }),
@@ -25245,7 +25618,7 @@ class MpvChEngine extends ChEngine {
       AppLog.add('PLAYER', '${when.isEmpty ? '' : '$when: '}${vids.isEmpty ? 'مفيش تراك صورة' : 'تراك الصورة: ${vids.join('، ')}'} • تراكات الصوت: ${auds.isEmpty ? '-' : auds.join('، ')}${ff.isEmpty ? '' : ' • النوع: $ff'}');
       final ts = _px?.tsInfo;
       if (vids.isEmpty && ts != null && ts.videoPid >= 0) {
-        AppLog.add('PLAYER', 'الـ PMT فيه صورة (${tsStreamName(ts.streams.firstWhere((s) => s.pid == ts.videoPid).type)} PID ${ts.videoPid}) بس mpv ملقاهاش${ts.isScrambled ? ' — البث متشفّر' : (ts.pidCount[ts.videoPid] ?? 0) == 0 ? ' — الريسيفر مش باعت باكتات الصورة' : ''}');
+        AppLog.add('PLAYER', 'الـ PMT فيه صورة (${tsStreamName(ts.streams.where((s) => s.pid == ts.videoPid).firstOrNull?.type ?? 0)} PID ${ts.videoPid}) بس mpv ملقاهاش${ts.isScrambled ? ' — البث متشفّر' : (ts.pidCount[ts.videoPid] ?? 0) == 0 ? ' — الريسيفر مش باعت باكتات الصورة' : ''}');
       }
     } catch (e) {
       AppLog.add('PLAYER', 'track-list ✗ $e');
@@ -25852,7 +26225,8 @@ class _StbPlayerPageState extends State<StbPlayerPage> {
     final pref = ChAudioPref.of(ch.id);
     final pick = chAudioPick(t, pref, favLang: ChAudioPref.favLang);
     if (pick == null) return;
-    final tr = t.firstWhere((x) => x.id == pick);
+    final tr = t.where((x) => x.id == pick).firstOrNull;
+    if (tr == null) return; // 2026-12-09: قايمة التراكات اتغيرت في النص
     if (tr.selected) {
       AppLog.add('PLAYER', 'الصوت: ${chAudioName(tr, t.indexOf(tr))} مختار أصلاً');
       return;
