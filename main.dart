@@ -300,7 +300,11 @@ class LibFile {
         chipsetGroup,
         models.join(' '),
         chips.join(' '),
+        id,
       ].join(' ').toLowerCase();
+
+  /// نفس اللي فوق من غير مسافات/شرط/نقط — «dvbs-1506tv» = «dvbs1506tv»
+  late final String compactBlob = LibSearch.compact(searchBlob);
 
   String get satsAr => switch (sats) {
         'nilesat' => 'نايل سات',
@@ -320,6 +324,144 @@ class LibFile {
         'christian' => 'مسيحي',
         _ => '',
       };
+}
+
+/// بحث المكتبة بالمعالج / الهاردوير (v7)
+/// بيستحمل: كبير/صغير، مسافات وشرط ونقط، أرقام عربي، جزء من الاسم («1506» تلاقي «dvbs-1506tv-V1.0-S1»)،
+/// وسطر النسخة كله من شاشة الريسيفر (بيطلّع منه الكلمات المهمة ويرتّب النتايج باللي طابق أكتر).
+class LibTok {
+  final String t;
+  final int w;
+  const LibTok(this.t, this.w);
+  bool get strong => w >= 10;
+  @override
+  String toString() => '$t:$w';
+}
+
+class LibSearch {
+  static const Set<String> _generic = {
+    'dvbs', 'dvbs2', 'dvb', 'dvbt', 'dvbt2', 'tv', 'rel', 'rel6', 'white', 'black', 'version', 'ver', 'sn', 'wifi',
+    'hd', 'fhd', 'hw', 'sw', 'fw', 'v10', 'the', 'new', 'old', 'bin', 'file', 'box',
+    'نسخه', 'هاردوار', 'هاردوير', 'هارد', 'وير', 'البرمجيات', 'برمجيات', 'سوفت', 'السوفت', 'معالج', 'المعالج', 'ملف', 'قنوات',
+    'ريسيفر', 'ضبط', 'الاعدادات', 'اعدادات', 'تاريخ', 'الانشاء', 'محمل', 'الرييسيه', 'الرئيسيه', 'واي', 'فاي', 'ابحث', 'بحث',
+  };
+
+  /// حروف وأرقام بس (عربي أو إنجليزي) بعد توحيد الأرقام والحروف العربي
+  static String compact(String s) => normAr(s).replaceAll(RegExp(r'[^a-z0-9\u0621-\u064A]'), '');
+
+  static int _digits(String t) => RegExp(r'[0-9]').allMatches(t).length;
+
+  /// الكلمات المهمة في اللي اتكتب، كل واحدة بوزنها
+  static List<LibTok> tokens(String q) {
+    final n = normAr(q).replaceAll('_', ' ');
+    final parts = n.split(RegExp(r'[^a-z0-9\u0621-\u064A]+')).where((e) => e.isNotEmpty).toList();
+    final out = <String, int>{};
+    void add(String t, int w) {
+      if (t.length < 3 || w <= 0) return;
+      if (_generic.contains(t)) return;
+      if ((out[t] ?? 0) < w) out[t] = w;
+    }
+
+    int weight(String t) {
+      final d = _digits(t);
+      final hasL = t.length > d;
+      if (d == t.length) {
+        if (d >= 8 && t.startsWith('20')) return 1; // تاريخ زي 20171122
+        if (d >= 4) return 10; // 1506 / 2507 / 6209
+        return 3; // 631 …
+      }
+      if (d >= 3 && hasL) return 10; // 1506tv / 2507l / 631c
+      if (d >= 1 && hasL) {
+        if (RegExp(r'^v[0-9]+$').hasMatch(t)) return 2; // v36
+        return 6; // svs9 / gx6605
+      }
+      return t.length >= 4 ? 3 : 1; // starnet / كلمة
+    }
+
+    for (final p in parts) {
+      add(p, weight(p));
+      // 1506tv → 1506 ، 2507l → 2507 ، rel6svs9 → svs9
+      for (final m in RegExp(r'[0-9]{3,}').allMatches(p)) {
+        final t = m.group(0)!;
+        if (t != p) add(t, weight(t));
+      }
+      for (final m in RegExp(r'[a-z]+[0-9]+').allMatches(p)) {
+        final t = m.group(0)!;
+        if (t != p) add(t, weight(t));
+      }
+    }
+    final l = [for (final e in out.entries) LibTok(e.key, e.value)];
+    l.sort((a, b) => b.w.compareTo(a.w));
+    return l;
+  }
+
+  /// كام نقطة الملف ده خد (0 = مش طالع)
+  static int score(LibFile f, String q, [List<LibTok>? toks]) {
+    final cq = compact(q);
+    if (cq.isEmpty) return 1;
+    final blob = f.compactBlob;
+    final tk = toks ?? tokens(q);
+    // كلمة واحدة أو كلام قصير: يكفي إنه يبقى جزء من الاسم
+    if (tk.length <= 1) {
+      if (blob.contains(cq)) return 100;
+      if (tk.isNotEmpty && blob.contains(tk.first.t)) return 50;
+      return 0;
+    }
+    var sc = blob.contains(cq) ? 100 : 0;
+    var strongHit = false;
+    var anyStrong = false;
+    var all = true;
+    for (final t in tk) {
+      if (t.strong) anyStrong = true;
+      if (blob.contains(t.t)) {
+        sc += t.w;
+        if (t.strong) strongHit = true;
+      } else {
+        all = false;
+      }
+    }
+    if (sc >= 100) return sc;
+    if (anyStrong) return strongHit ? sc : 0;
+    return all ? sc : 0;
+  }
+
+  /// النتايج مترتبة: اللي طابق أكتر الأول، ولو متساويين بنفس ترتيب المكتبة
+  static List<LibFile> search(List<LibFile> files, String q) {
+    if (compact(q).isEmpty) return List<LibFile>.of(files);
+    final tk = tokens(q);
+    final scored = <(LibFile, int, int)>[];
+    for (var i = 0; i < files.length; i++) {
+      final s = score(files[i], q, tk);
+      if (s > 0) scored.add((files[i], s, i));
+    }
+    scored.sort((a, b) => a.$2 != b.$2 ? b.$2.compareTo(a.$2) : a.$3.compareTo(b.$3));
+    return [for (final e in scored) e.$1];
+  }
+
+  /// الكلمات اللي طابقت في الملف (للسطر الصغير تحت النتيجة)
+  static List<String> hits(LibFile f, String q) {
+    final tk = tokens(q);
+    final blob = f.compactBlob;
+    if (tk.length <= 1) return [compact(q)];
+    return [for (final t in tk) if (t.w >= 3 && blob.contains(t.t)) t.t];
+  }
+
+  /// أرقام المعالجات اللي في المكتبة (للاختيار السريع)، الأكتر تكرار الأول
+  static List<String> chipNumbers(List<LibFile> files, {int max = 14}) {
+    final cnt = <String, int>{};
+    for (final f in files) {
+      final src = normAr([f.chipsetGroup, ...f.chips, ...f.models].join(' '));
+      final seen = <String>{};
+      for (final m in RegExp(r'(?<![0-9])[0-9]{4}[a-z]{0,2}(?![0-9])').allMatches(src)) {
+        final t = m.group(0)!;
+        final base = RegExp(r'[0-9]{4}').firstMatch(t)!.group(0)!;
+        if (base.startsWith('19') || base.startsWith('20')) continue; // سنين
+        if (seen.add(base)) cnt[base] = (cnt[base] ?? 0) + 1;
+      }
+    }
+    final l = cnt.keys.toList()..sort((a, b) => cnt[b] != cnt[a] ? cnt[b]!.compareTo(cnt[a]!) : a.compareTo(b));
+    return l.take(max).toList();
+  }
 }
 
 class Library extends ChangeNotifier {
@@ -4460,8 +4602,8 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   List<LibFile> _shown() {
-    final q = _q.text.trim().toLowerCase();
-    return Library.i.files.where((f) {
+    final q = _q.text.trim();
+    final base0 = Library.i.files.where((f) {
       if (_kind == 'channels' && !f.isChannels) return false;
       if (_kind == 'firmware' && f.isChannels) return false;
       for (final c in _chips) {
@@ -4477,9 +4619,92 @@ class _LibraryPageState extends State<LibraryPage> {
         };
         if (!ok) return false;
       }
-      if (q.isEmpty) return true;
-      return f.searchBlob.contains(q);
+      return true;
     }).toList();
+    if (q.isEmpty) return base0;
+    return LibSearch.search(base0, q);
+  }
+
+  void _setQ(String v) {
+    setState(() {
+      _q.text = v;
+      _q.selection = TextSelection.collapsed(offset: v.length);
+    });
+  }
+
+  /// صف «المعالجات»: أرقام المعالجات اللي في المكتبة + موديل الريسيفر المتوصل
+  Widget _chipPicker(Library lib) {
+    final nums = LibSearch.chipNumbers(lib.files);
+    final rx = Rx.i;
+    final model = rx.ok ? (rx.info?.model ?? '').trim() : '';
+    if (nums.isEmpty && model.isEmpty) return const SizedBox.shrink();
+    final cq = LibSearch.compact(_q.text);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+      child: SizedBox(
+        height: 26,
+        child: ListView(
+          scrollDirection: Axis.horizontal,
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(left: 6, top: 5),
+              child: Text('المعالج:', style: TextStyle(fontSize: 10, color: kGold, fontWeight: FontWeight.w700)),
+            ),
+            if (model.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(left: 6),
+                child: Pill('من الريسيفر المتوصل: $model', on: cq == LibSearch.compact(model), tint: kInfo, onTap: () => _setQ(model)),
+              ),
+            for (final n in nums)
+              Padding(
+                padding: const EdgeInsets.only(left: 6),
+                child: Pill(n, on: cq == n, onTap: () => _setQ(cq == n ? '' : n)),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _grpHdr(String t, int n, Color col) => Padding(
+        padding: const EdgeInsets.fromLTRB(2, 6, 2, 6),
+        child: Row(children: [
+          Container(width: 3, height: 14, decoration: BoxDecoration(color: col, borderRadius: BorderRadius.circular(2))),
+          const SizedBox(width: 7),
+          Text('$t ($n)', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: col)),
+        ]),
+      );
+
+  Widget _hitRow(BuildContext c, LibFile f, String q) {
+    final h = LibSearch.hits(f, q);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (h.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(right: 6, bottom: 2),
+            child: Text('طابق: ${h.take(4).join(' · ')}', style: TextStyle(fontSize: 8.5, color: kGold)),
+          ),
+        libRow(c, f),
+      ],
+    );
+  }
+
+  /// نتايج البحث مقسومة: ملفات القنوات / السوفت
+  Widget _grouped(List<LibFile> shown) {
+    final q = _q.text.trim();
+    final ch = [for (final f in shown) if (f.isChannels) f];
+    final fw = [for (final f in shown) if (!f.isChannels) f];
+    return SliverList.list(children: [
+      if (ch.isNotEmpty) ...[
+        _grpHdr('ملفات القنوات', ch.length, kGold),
+        for (final f in ch) _hitRow(context, f, q),
+      ],
+      if (fw.isNotEmpty) ...[
+        _grpHdr('السوفت', fw.length, kInfo),
+        for (final f in fw) _hitRow(context, f, q),
+      ],
+    ]);
   }
 
   Widget _importCard() {
@@ -4539,7 +4764,7 @@ class _LibraryPageState extends State<LibraryPage> {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: Library.i,
+      listenable: Listenable.merge(<Listenable>[Library.i, Rx.i]),
       builder: (context, _) {
         final lib = Library.i;
         if (lib.loading) return const Center(child: CircularProgressIndicator());
@@ -4622,7 +4847,7 @@ class _LibraryPageState extends State<LibraryPage> {
                     onChanged: (_) => setState(() {}),
                     style: const TextStyle(fontSize: 12),
                     decoration: InputDecoration(
-                      hintText: 'دوّر بالموديل أو المعالج أو اسم الملف',
+                      hintText: 'ابحث بالمعالج / الهاردوير — زي 1506 أو 2507L',
                       prefixIcon: const Icon(Icons.search_rounded, size: 18),
                       suffixIcon: _q.text.isEmpty
                           ? null
@@ -4631,6 +4856,7 @@ class _LibraryPageState extends State<LibraryPage> {
                   ),
                 ),
               ),
+              SliverToBoxAdapter(child: _chipPicker(lib)),
               SliverToBoxAdapter(
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
@@ -4681,7 +4907,9 @@ class _LibraryPageState extends State<LibraryPage> {
                           child: Text('مفيش ملفات بالبحث ده', style: const TextStyle(fontSize: 12, color: kMuted), textAlign: TextAlign.center),
                         ),
                       )
-                    : SliverList.builder(itemCount: shown.length, itemBuilder: (c, i) => libRow(c, shown[i])),
+                    : (_q.text.trim().isEmpty
+                        ? SliverList.builder(itemCount: shown.length, itemBuilder: (c, i) => libRow(c, shown[i]))
+                        : _grouped(shown)),
               ),
               const SliverToBoxAdapter(child: SizedBox(height: 14)),
             ],
