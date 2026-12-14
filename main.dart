@@ -29264,6 +29264,145 @@ UpdInfo? updParseRelease(Map j) {
   return UpdInfo(tag: tag, apkUrl: apk, pageUrl: page.isEmpty ? 'https://github.com/$kUpdRepo/releases/latest' : page, size: size);
 }
 
+
+// ---- حفظ ملف التحديث واستكماله بعد الخروج والرجوع ----
+// الملف في فولدر خارجي ظاهر للتطبيق (Android/data/<pkg>/files/Download/updates)
+// واسمه فيه رقم النسخة، وجنبه .part للجزء اللي اتنزّل و .json لحالة التحميل.
+class _UpdLocal {
+  final int got;
+  final int total;
+  final bool complete;
+  const _UpdLocal(this.got, this.total, this.complete);
+  int get pct => total > 0 ? (got * 100 ~/ total).clamp(0, 100) : 0;
+}
+
+String _updSafeTag(String tag) => tag.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+String _updFileName(UpdInfo info) => 'A2R-SAT-${_updSafeTag(info.tag)}.apk';
+File _updFinal(String dir, UpdInfo info) => File('$dir/${_updFileName(info)}');
+File _updPart(String dir, UpdInfo info) => File('${_updFinal(dir, info).path}.part');
+File _updStateFile(String dir, UpdInfo info) => File('${_updFinal(dir, info).path}.json');
+
+Future<String?> _updDirPath() async {
+  try {
+    final d = await _updCh.invokeMethod<String>('updCacheDir');
+    if (d == null || d.isEmpty) return null;
+    Directory(d).createSync(recursive: true);
+    return d;
+  } catch (_) {
+    return null;
+  }
+}
+
+bool _updPk(File f) {
+  try {
+    if (!f.existsSync() || f.lengthSync() < 1024 * 1024) return false;
+    final raf = f.openSync();
+    final h = raf.readSync(2);
+    raf.closeSync();
+    return h.length == 2 && h[0] == 0x50 && h[1] == 0x4B;
+  } catch (_) {
+    return false;
+  }
+}
+
+void _updWriteState(String dir, UpdInfo info, int total, int got) {
+  try {
+    _updStateFile(dir, info).writeAsStringSync(
+      jsonEncode({'tag': info.tag, 'url': info.apkUrl, 'page': info.pageUrl, 'total': total, 'got': got}),
+      flush: true,
+    );
+  } catch (_) {}
+}
+
+Map<String, dynamic>? _updReadState(File f) {
+  try {
+    final j = jsonDecode(f.readAsStringSync());
+    return j is Map<String, dynamic> ? j : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// نسخة أحدث بتنسخ اللي قبلها: نمسح ملفات أي نسخة تانية في فولدر التحديث.
+void _updCleanOthers(String dir, String? keepTag) {
+  try {
+    final keep = keepTag == null ? null : 'A2R-SAT-${_updSafeTag(keepTag)}.apk';
+    for (final e in Directory(dir).listSync()) {
+      if (e is! File) continue;
+      final n = e.path.split('/').last;
+      if (!n.startsWith('A2R-SAT-') && n != 'a2r_sat_update.apk' && n != 'a2r_sat_update.apk.part') continue;
+      if (keep != null && n.startsWith(keep)) continue;
+      try {
+        e.deleteSync();
+      } catch (_) {}
+    }
+  } catch (_) {}
+}
+
+_UpdLocal _updInspect(String dir, UpdInfo info) {
+  _updCleanOthers(dir, info.tag);
+  var total = info.size;
+  final st = _updReadState(_updStateFile(dir, info));
+  if (total <= 0 && st != null && st['total'] is int) total = st['total'] as int;
+  final fin = _updFinal(dir, info);
+  final part = _updPart(dir, info);
+  if (fin.existsSync()) {
+    final len = fin.lengthSync();
+    if (_updPk(fin) && (total <= 0 || len == total)) {
+      return _UpdLocal(len, total > 0 ? total : len, true);
+    }
+    try {
+      if (!part.existsSync() && total > 0 && len < total) fin.renameSync(part.path);
+      else fin.deleteSync();
+    } catch (_) {}
+  }
+  var got = part.existsSync() ? part.lengthSync() : 0;
+  if (total > 0 && got > total) {
+    try {
+      part.deleteSync();
+    } catch (_) {}
+    got = 0;
+  }
+  if (total > 0 && got == total && _updPk(part)) {
+    try {
+      part.renameSync(fin.path);
+      return _UpdLocal(got, total, true);
+    } catch (_) {}
+  }
+  return _UpdLocal(got, total, false);
+}
+
+/// لو GitHub مش واصل بس في تحديث محفوظ أحدث من المتثبت، نعرضه.
+Future<UpdInfo?> _updPersisted() async {
+  final dir = await _updDirPath();
+  if (dir == null) return null;
+  UpdInfo? best;
+  try {
+    for (final e in Directory(dir).listSync()) {
+      if (e is! File || !e.path.endsWith('.apk.json')) continue;
+      final st = _updReadState(e);
+      if (st == null) continue;
+      final tag = (st['tag'] ?? '').toString();
+      final url = (st['url'] ?? '').toString();
+      if (tag.isEmpty || url.isEmpty || !updIsNewer(tag, appVersion)) continue;
+      final info = UpdInfo(
+        tag: tag,
+        apkUrl: url,
+        pageUrl: (st['page'] ?? '').toString(),
+        size: st['total'] is int ? st['total'] as int : 0,
+      );
+      if (best == null || updIsNewer(tag, best.tag)) best = info;
+    }
+  } catch (_) {}
+  if (best == null) {
+    _updCleanOthers(dir, null);
+    return null;
+  }
+  final local = _updInspect(dir, best);
+  if (!local.complete && local.got <= 0) return null;
+  return best;
+}
+
 class AppUpdate {
   static DateTime? _lastCheck;
   static bool _skipped = false; // «بعدين» = منسألش تاني لحد ما التطبيق يتفتح من جديد
@@ -29330,6 +29469,12 @@ class AppUpdate {
         AppLog.add('UPD', 'في نسخة جديدة ${r.tag}');
       } else if (r != null) {
         _pending = null;
+        final dir = await _updDirPath();
+        if (dir != null) _updCleanOthers(dir, null);
+      } else {
+        // GitHub مش واصل: تحديث محفوظ (كامل أو جزئي) من فتحة قبل كده؟
+        _pending = await _updPersisted();
+        if (_pending != null) AppLog.add('UPD', 'تحديث محفوظ ${_pending!.tag}');
       }
     } finally {
       _checking = false;
@@ -29375,6 +29520,13 @@ class AppUpdate {
     if (!context.mounted) return;
     m?.hideCurrentSnackBar();
     if (r == null) {
+      final saved = await _updPersisted();
+      if (saved != null && context.mounted) {
+        _pending = saved;
+        _skipped = false;
+        await _offer(context, saved);
+        return;
+      }
       m?.showSnackBar(const SnackBar(content: Text('مقدرتش أوصل لـ GitHub دلوقتي، اتأكد من النت وجرّب تاني')));
       return;
     }
@@ -29383,6 +29535,8 @@ class AppUpdate {
       return;
     }
     if (!updIsNewer(r.tag, appVersion)) {
+      final dir = await _updDirPath();
+      if (dir != null) _updCleanOthers(dir, null);
       m?.showSnackBar(SnackBar(content: Text('إنت على آخر نسخة ${updLabel(appVersion)}')));
       return;
     }
@@ -29398,16 +29552,34 @@ class AppUpdate {
   static Future<void> _offer(BuildContext context, UpdInfo r) async {
     if (_dialogOpen || _downloading) return;
     _dialogOpen = true;
+    final dir0 = await _updDirPath();
+    final local = dir0 == null ? const _UpdLocal(0, 0, false) : _updInspect(dir0, r);
+    if (!context.mounted) {
+      _dialogOpen = false;
+      return;
+    }
     bool? go;
     try {
       go = await showDialog<bool>(
         context: context,
         builder: (d) => AlertDialog(
           title: Text('في تحديث جديد ${updLabel(r.tag)} — حدّث دلوقتي'),
-          content: Text('النسخة اللي عندك ${updLabel(appVersion)}.\nالتحديث بيتثبت فوق القديم، وبياناتك وإعداداتك بتفضل زي ما هي.'),
+          content: Text('النسخة اللي عندك ${updLabel(appVersion)}.\nالتحديث بيتثبت فوق القديم، وبياناتك وإعداداتك بتفضل زي ما هي.' +
+              (local.complete
+                  ? '\nالتحديث متنزّل جاهز على الموبايل.'
+                  : local.got > 0
+                      ? '\nاتنزّل منه ${local.pct}% قبل كده، وهيتكمل من مكان ما وقف.'
+                      : '')),
           actions: [
             TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('بعدين')),
-            FilledButton(onPressed: () => Navigator.pop(d, true), child: const Text('حدّث')),
+            FilledButton(
+              onPressed: () => Navigator.pop(d, true),
+              child: Text(local.complete
+                  ? 'تثبيت'
+                  : local.got > 0
+                      ? 'استكمال التحميل ${local.pct}%'
+                      : 'حدّث'),
+            ),
           ],
         ),
       );
@@ -29445,89 +29617,140 @@ class AppUpdate {
   static Future<void> _downloadAndInstall(BuildContext context, UpdInfo r) async {
     final url = r.apkUrl;
     if (url == null) return;
-    _downloading = true;
-    final progress = ValueNotifier<double>(-1);
-    var cancelled = false;
-    HttpClient? hc;
-    final nav = Navigator.of(context, rootNavigator: true);
-    unawaited(showDialog<void>(
-      context: context,
-      useRootNavigator: true,
-      barrierDismissible: false,
-      builder: (d) => PopScope(
-        canPop: false,
-        child: AlertDialog(
-          title: Text('بنزّل ${updLabel(r.tag)}…'),
-          content: ValueListenableBuilder<double>(
-            valueListenable: progress,
-            builder: (_, p, child) => Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-              LinearProgressIndicator(value: p < 0 ? null : p),
-              const SizedBox(height: 8),
-              Text(p < 0 ? 'استنى شوية…' : '${(p * 100).toStringAsFixed(0)}%'),
-            ]),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () {
-                cancelled = true;
-                hc?.close(force: true);
-              },
-              child: const Text('إلغاء'),
-            ),
-          ],
-        ),
-      ),
-    ));
-    String? path;
-    try {
-      final dir = await _updCh.invokeMethod<String>('updCacheDir');
-      if (dir == null || dir.isEmpty) throw 'no dir';
-      final f = File('$dir/a2r_sat_update.apk');
-      final part = File('${f.path}.part');
-      if (f.existsSync()) f.deleteSync();
-      if (part.existsSync()) part.deleteSync();
-      hc = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 20)
-        ..userAgent = 'A2R-SAT-updater';
-      final rq = await hc.getUrl(Uri.parse(url)); // GitHub بيحوّل لرابط التنزيل: HttpClient بيتبعه لوحده
-      final rs = await rq.close().timeout(const Duration(seconds: 30));
-      if (rs.statusCode != 200) throw 'http ${rs.statusCode}';
-      final total = rs.contentLength > 0 ? rs.contentLength : r.size;
-      final sink = part.openWrite();
-      var got = 0;
-      try {
-        await for (final chunk in rs.timeout(const Duration(seconds: 60))) {
-          if (cancelled) break;
-          sink.add(chunk);
-          got += chunk.length;
-          if (total > 0) progress.value = (got / total).clamp(0.0, 1.0);
-        }
-        await sink.flush();
-      } finally {
-        await sink.close();
-      }
-      if (cancelled) throw 'cancelled';
-      if ((total > 0 && got != total) || got < 1024 * 1024) throw 'size $got/$total';
-      final raf = part.openSync();
-      final head = raf.readSync(2);
-      raf.closeSync();
-      if (head.length < 2 || head[0] != 0x50 || head[1] != 0x4B) throw 'not apk';
-      path = (await part.rename(f.path)).path;
-    } catch (e) {
-      if (!cancelled) AppLog.add('UPD', 'التنزيل فشل: $e');
-      path = null;
-    } finally {
-      hc?.close(force: true);
-      _downloading = false;
-      if (nav.mounted) nav.pop();
-      progress.dispose();
-    }
-    if (cancelled || !context.mounted) return;
-    if (path == null) {
-      // التنزيل فشل (نت / TLS قديم) → نفتح لينك التنزيل في المتصفح
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(const SnackBar(content: Text('التنزيل من جوه التطبيق مانفعش، هفتحلك اللينك في المتصفح')));
-      await _openInBrowser(context, r);
+    final dir = await _updDirPath();
+    if (dir == null) {
+      if (context.mounted) await _openInBrowser(context, r);
       return;
+    }
+    var local = _updInspect(dir, r);
+    String? path;
+    if (local.complete) {
+      path = _updFinal(dir, r).path; // متنزّل جاهز → تثبيت على طول
+    } else {
+      _downloading = true;
+      final progress = ValueNotifier<double>(
+          local.total > 0 ? local.got / local.total : -1);
+      var cancelled = false;
+      HttpClient? hc;
+      final nav = Navigator.of(context, rootNavigator: true);
+      unawaited(showDialog<void>(
+        context: context,
+        useRootNavigator: true,
+        barrierDismissible: false,
+        builder: (d) => PopScope(
+          canPop: false,
+          child: AlertDialog(
+            title: Text('بنزّل ${updLabel(r.tag)}…'),
+            content: ValueListenableBuilder<double>(
+              valueListenable: progress,
+              builder: (_, p, child) => Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                LinearProgressIndicator(value: p < 0 ? null : p),
+                const SizedBox(height: 8),
+                Text(p < 0 ? 'استنى شوية…' : '${(p * 100).toStringAsFixed(0)}%'),
+              ]),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () {
+                  cancelled = true;
+                  hc?.close(force: true);
+                },
+                child: const Text('إيقاف مؤقت'),
+              ),
+            ],
+          ),
+        ),
+      ));
+      var got = local.got;
+      var total = local.total;
+      try {
+        final fin = _updFinal(dir, r);
+        final part = _updPart(dir, r);
+        _updWriteState(dir, r, total, got);
+        hc = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 20)
+          ..userAgent = 'A2R-SAT-updater';
+        final rq = await hc.getUrl(Uri.parse(url)); // GitHub بيحوّل لرابط التنزيل: HttpClient بيتبعه لوحده
+        if (got > 0) rq.headers.set(HttpHeaders.rangeHeader, 'bytes=$got-');
+        final rs = await rq.close().timeout(const Duration(seconds: 30));
+        if (rs.statusCode == 416 && total > 0 && got == total) {
+          // الجزء المحفوظ هو الملف كله أصلاً
+        } else if (rs.statusCode == 200 || rs.statusCode == 206) {
+          if (rs.statusCode == 206) {
+            final cr = rs.headers.value(HttpHeaders.contentRangeHeader) ?? '';
+            final m = RegExp(r'bytes (\d+)-(\d+)/(\d+|\*)').firstMatch(cr);
+            if (m == null || int.parse(m.group(1)!) != got) {
+              try {
+                part.deleteSync();
+              } catch (_) {}
+              throw 'range mismatch';
+            }
+            if (m.group(3) != '*') total = int.parse(m.group(3)!);
+            if (total <= 0 && rs.contentLength > 0) total = got + rs.contentLength;
+          } else {
+            got = 0; // السيرفر مردش بـ Range → نبدأ من الأول
+            if (rs.contentLength > 0) total = rs.contentLength;
+            if (total <= 0) total = r.size;
+          }
+          final sink = part.openWrite(
+              mode: rs.statusCode == 206 ? FileMode.append : FileMode.write);
+          var sinceFlush = 0;
+          var lastState = DateTime.now();
+          try {
+            await for (final chunk in rs.timeout(const Duration(seconds: 60))) {
+              if (cancelled) break;
+              sink.add(chunk);
+              got += chunk.length;
+              sinceFlush += chunk.length;
+              if (total > 0) progress.value = (got / total).clamp(0.0, 1.0);
+              if (sinceFlush >= 1024 * 1024 ||
+                  DateTime.now().difference(lastState).inSeconds >= 2) {
+                sinceFlush = 0;
+                lastState = DateTime.now();
+                await sink.flush(); // البايتات والحالة يتسجلوا أول بأول
+                _updWriteState(dir, r, total, got);
+              }
+            }
+          } finally {
+            await sink.flush();
+            await sink.close();
+            _updWriteState(dir, r, total, got);
+          }
+        } else {
+          throw 'http ${rs.statusCode}';
+        }
+        if (cancelled) throw 'cancelled'; // الجزء المحفوظ يفضل مكانه للاستكمال
+        local = _updInspect(dir, r);
+        if (!local.complete) {
+          if ((total > 0 && got != total) || got < 1024 * 1024) throw 'size $got/$total';
+          if (!_updPk(part)) throw 'not apk';
+          if (fin.existsSync()) fin.deleteSync();
+          part.renameSync(fin.path);
+          _updWriteState(dir, r, total > 0 ? total : got, got);
+        }
+        path = fin.path;
+      } catch (e) {
+        if (!cancelled) AppLog.add('UPD', 'التنزيل فشل: $e');
+        path = null;
+        if (!cancelled && got > 0 && context.mounted) {
+          final pct = total > 0 ? ' ${(got * 100 ~/ total).clamp(0, 100)}%' : '';
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
+              content: Text('التحميل وقف عند$pct واتحفظ — دوس «دوّر على تحديث» علشان تكمّله')));
+        }
+      } finally {
+        hc?.close(force: true);
+        _downloading = false;
+        if (nav.mounted) nav.pop();
+        progress.dispose();
+      }
+      if (cancelled || !context.mounted) return;
+      if (path == null) {
+        if (got > 0) return; // محفوظ للاستكمال، منفتحش المتصفح
+        // التنزيل فشل من أوله (نت / TLS قديم) → نفتح لينك التنزيل في المتصفح
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(const SnackBar(content: Text('التنزيل من جوه التطبيق مانفعش، هفتحلك اللينك في المتصفح')));
+        await _openInBrowser(context, r);
+        return;
+      }
     }
     try {
       var can = await _updCh.invokeMethod<bool>('updCanInstall') ?? true;
@@ -29551,6 +29774,7 @@ class AppUpdate {
       if (context.mounted) await _openInBrowser(context, r);
     }
   }
+
 }
 
 // [HOME-SHARED] صفحة الأمان بتاعة A2R Home (مفتاح «قفل بالباسورد» + قراية تانية بعد الحفظ)
