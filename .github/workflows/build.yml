@@ -359,7 +359,11 @@ jobs:
                       "openUri" -> result.success(openUri(ctx, call.argument<String>("uri") ?: "", call.argument<String>("mime") ?: "*/*"))
                       // ---- التحديث من جوه التطبيق (GitHub Releases) ----
                       "updCacheDir" -> {
-                          val d = ctx.externalCacheDir ?: ctx.cacheDir
+                          // فولدر خارجي ظاهر للتطبيق (Android/data/<pkg>/files/Download/updates):
+                          // ملف التحديث يفضل موجود بعد الخروج علشان التثبيت/الاستكمال.
+                          val base = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: ctx.filesDir
+                          val d = File(base, "updates")
+                          d.mkdirs()
                           result.success(d.absolutePath)
                       }
                       "updCanInstall" -> {
@@ -672,6 +676,8 @@ jobs:
           open(os.path.join(resdir, 'xml', 'a2r_upd_paths.xml'), 'w', encoding='utf-8').write(
               '<?xml version="1.0" encoding="utf-8"?>\n<paths>\n'
               '    <external-cache-path name="upd_ext" path="."/>\n'
+              '    <external-files-path name="upd_ext_files" path="Download/updates/"/>\n'
+              '    <files-path name="upd_files" path="updates/"/>\n'
               '    <cache-path name="upd_int" path="."/>\n'
               '</paths>\n')
           gk = glob.glob('android/app/build.gradle.kts')
